@@ -320,6 +320,32 @@ func TestReconcile(t *testing.T) {
 	if api := proposal("deployment-api"); api.Status.Phase != v1alpha1.PhasePROpen || gh.created != 3 {
 		t.Errorf("after snooze: phase=%s created=%d", api.Status.Phase, gh.created)
 	}
+
+	// 6. The agent drops out of the group (no recommendation any more) while the api's
+	// proposal changes. The branch is rebuilt without the agent, so its proposal must stop
+	// saying it is in that pull request.
+	if agent := proposal("daemonset-agent"); agent.Status.Phase != v1alpha1.PhasePROpen {
+		t.Fatalf("agent before dropping out: %s", agent.Status.Phase)
+	}
+	if err := c.Delete(ctx, vpa("DaemonSet", "agent", "agent", "100m", "100Mi")); err != nil {
+		t.Fatal(err)
+	}
+	apiVPA := vpa("Deployment", "api", "api", "400m", "300Mi")
+	if err := c.Get(ctx, client.ObjectKeyFromObject(apiVPA), apiVPA); err != nil {
+		t.Fatal(err)
+	}
+	unstructured.SetNestedSlice(apiVPA.Object, []any{map[string]any{"containerName": "api", "target": map[string]any{"cpu": "400m", "memory": "300Mi"}}}, "status", "recommendation", "containerRecommendations")
+	if err := c.Update(ctx, apiVPA); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(7 * 24 * time.Hour)
+	reconcile()
+	if n := git(t, remote, "rev-list", "--count", "main..resizeback/shop/default/app-shop@main"); n != "1" {
+		t.Errorf("branch should hold the api's commit only, got %s commits", n)
+	}
+	if api, agent := proposal("deployment-api"), proposal("daemonset-agent"); api.Status.Phase != v1alpha1.PhasePROpen || agent.Status.Phase != "" || agent.Status.PullRequestURL != "" {
+		t.Errorf("after the agent dropped out: api=%s agent=%+v", api.Status.Phase, agent.Status)
+	}
 }
 
 func TestBranch(t *testing.T) {

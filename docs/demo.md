@@ -1,7 +1,7 @@
 # Demo run
 
 One run of the operator on 2026-11-29 against the three applications in [`demo/`](../demo), one per source format.
-So that the pull requests would not land in this repository, each directory was pushed to a private repository of its own (`spro1/resizeback-demo-helm`, `-kustomize`, `-plain`) with the directory as its root. Everything below is the real output of that run.
+So that the pull requests would not land in this repository, each directory was pushed to a temporary private repository of its own (`spro1/resizeback-demo-helm`, `-kustomize`, `-plain`) with the directory as its root. Those repositories are gone, so the pull request links in the output below lead nowhere; the diffs and the body are reproduced here instead. Everything below is the real output of that run.
 
 | Source | Format | Workloads | Result |
 | --- | --- | --- | --- |
