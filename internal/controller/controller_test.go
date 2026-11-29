@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"net/http"
 	"net/http/httptest"
@@ -290,6 +291,10 @@ func TestReconcile(t *testing.T) {
 	}
 	if gh.created != 2 || gh.labels != 2 {
 		t.Errorf("created=%d labels=%d", gh.created, gh.labels)
+	}
+
+	if testutil.ToFloat64(runsTotal) < 2 || testutil.ToFloat64(pullRequestsTotal) != 2 || testutil.ToFloat64(failuresTotal.WithLabelValues("KeyRequired")) < 1 {
+		t.Errorf("metrics: runs=%v pull requests=%v KeyRequired=%v", testutil.ToFloat64(runsTotal), testutil.ToFloat64(pullRequestsTotal), testutil.ToFloat64(failuresTotal.WithLabelValues("KeyRequired")))
 	}
 
 	// 2. Nothing runs before the schedule says so.
@@ -598,5 +603,29 @@ func TestBranchIsAValidRef(t *testing.T) {
 	name := branch("", pol, sb)
 	if out, err := exec.Command("git", "check-ref-format", "refs/heads/"+name).CombinedOutput(); err != nil {
 		t.Errorf("%s: %v %s", name, err, out)
+	}
+}
+
+func TestPRBodyTotals(t *testing.T) {
+	plans := []*plan{
+		{w: workload{Kind: "Deployment", ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "shop"}, Replicas: 2}, changes: []v1alpha1.ProposedChange{
+			{Container: "api", Field: "requests.cpu", From: "500m", To: "250m"},
+			{Container: "api", Field: "requests.memory", From: "512Mi", To: "384Mi"},
+			{Container: "init:setup", Field: "requests.cpu", From: "500m", To: "250m"}, // not part of a running pod's requests
+		}},
+		{w: workload{Kind: "Deployment", ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "shop"}, Replicas: 1}, changes: []v1alpha1.ProposedChange{
+			{Container: "worker", Field: "requests.cpu", From: "50m", To: "224m"},
+			{Container: "worker", Field: "limits.cpu", From: "", To: "1"}, // no previous value, no delta
+		}},
+	}
+	body := prBody(plans)
+	for _, want := range []string{
+		"Requests in total, at the current replica counts: CPU -326m, memory -256Mi.",
+		"Requests across 2 pods: CPU -500m, memory -256Mi.",
+		"Requests across 1 pod: CPU +174m.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in:\n%s", want, body)
+		}
 	}
 }

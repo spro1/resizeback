@@ -146,7 +146,7 @@ func TestDecideLimitOnly(t *testing.T) {
 	rec := map[string]resource.Quantity{"cpu": resource.MustParse("100m"), "memory": resource.MustParse("100Mi")}
 	got := Decide(cur, rec, nil, Params{MinChange: 15, MaxDecrease: 50, MaxMemoryDecrease: 25})
 	// The limit stays: it was written on purpose, and lowering it to a recommendation risks an OOM kill.
-	if len(got) != 2 || got["requests.cpu"] != "1000m" || got["requests.memory"] != "768Mi" {
+	if len(got) != 2 || got["requests.cpu"] != "1" || got["requests.memory"] != "768Mi" {
 		t.Errorf("got %v", got)
 	}
 }
@@ -213,5 +213,63 @@ spec:
 	after := map[Container]map[string]any{target: res("250m"), other: res("250m")}
 	if err := verify(before, after, target, Changes{"requests.cpu": "250m"}); err == nil {
 		t.Error("an init container of another workload moved and it passed")
+	}
+}
+
+// Whole cores and whole gibibytes are written the way a person would write them.
+func TestDecideWritesReadableQuantities(t *testing.T) {
+	cur := map[string]any{"requests": map[string]any{"cpu": "4", "memory": "4Gi"}}
+	rec := map[string]resource.Quantity{"cpu": resource.MustParse("100m"), "memory": resource.MustParse("100Mi")}
+	got := Decide(cur, rec, nil, Params{MinChange: 15, MaxDecrease: 50, MaxMemoryDecrease: 25})
+	if got["requests.cpu"] != "2" || got["requests.memory"] != "3Gi" {
+		t.Errorf("got %v", got)
+	}
+	cur = map[string]any{"requests": map[string]any{"cpu": "3", "memory": "3Gi"}}
+	got = Decide(cur, rec, nil, Params{MinChange: 15, MaxDecrease: 50, MaxMemoryDecrease: 25})
+	if got["requests.cpu"] != "1500m" || got["requests.memory"] != "2304Mi" {
+		t.Errorf("not whole: got %v", got)
+	}
+}
+
+// A comment after the value stays in its column when the value gets longer or shorter.
+func TestSetKeepsCommentColumn(t *testing.T) {
+	for _, tc := range []struct{ in, value, want string }{
+		{"cpu: 50m       # a guess\n", "224m", "cpu: 224m      # a guess\n"},
+		{"cpu: 1000m # tight\n", "2", "cpu: 2     # tight\n"},
+		{"cpu: 5m # no room\n", "1500m", "cpu: 1500m # no room\n"},
+		{"cpu: \"1\"   # quoted\n", "250m", "cpu: \"250m\" # quoted\n"},
+		{"cpu: 500m\n", "250m", "cpu: 250m\n"},
+	} {
+		out, err := Set([]byte(tc.in), []string{"cpu"}, tc.value)
+		if err != nil || string(out) != tc.want {
+			t.Errorf("%q -> %q, want %q (%v)", tc.in, out, tc.want, err)
+		}
+	}
+}
+
+// When the resource and a patch on it are both under the overlay and either could take the
+// edit, the patch is chosen: that is where the overlay's author put the sizing.
+func TestKustomizePrefersListedPatch(t *testing.T) {
+	repo := t.TempDir()
+	write(t, repo, map[string]string{
+		"overlay/kustomization.yaml": "resources:\n  - a-deployment.yaml\npatches:\n  - path: z-sizing.yaml\n",
+		"overlay/a-deployment.yaml":  strings.Replace(deployment, "CPU", "500m", 1),
+		"overlay/z-sizing.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          resources:
+            requests:
+              memory: 256Mi
+`,
+	})
+	file, err := Source{Root: repo, Path: "overlay"}.Apply(Container{"Deployment", "api", "api"}, Changes{"requests.cpu": "250m"})
+	if err != nil || file != "overlay/z-sizing.yaml" {
+		t.Errorf("edited %q, %v", file, err)
 	}
 }

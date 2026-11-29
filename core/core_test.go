@@ -331,7 +331,7 @@ func TestDecide(t *testing.T) {
 		"no request yet":            {res(nil, nil), q("120m", "100M"), nil, p, Changes{"requests.cpu": "120m", "requests.memory": "96Mi"}},
 		"limit stays":               {res(cpu("500m"), cpu("1")), q("300m", ""), nil, p, Changes{"requests.cpu": "300m"}},
 		"equal limit moves along":   {res(cpu("500m"), cpu("500m")), q("300m", ""), nil, p, Changes{"requests.cpu": "300m", "limits.cpu": "300m"}},
-		"request above limit":       {res(cpu("500m"), cpu("1")), q("2", ""), nil, p, Changes{"requests.cpu": "2000m", "limits.cpu": "4000m"}},
+		"request above limit":       {res(cpu("500m"), cpu("1")), q("2", ""), nil, p, Changes{"requests.cpu": "2", "limits.cpu": "4"}},
 		"keepRatio":                 {res(cpu("500m"), cpu("1")), q("300m", ""), nil, Params{MinChange: 15, MaxDecrease: 50, KeepRatio: true}, Changes{"requests.cpu": "300m", "limits.cpu": "600m"}},
 		"resource an HPA scales on": {res(cpu("500m"), nil), q("300m", ""), map[string]bool{"cpu": true}, p, Changes{}},
 	} {

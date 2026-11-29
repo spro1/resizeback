@@ -142,6 +142,8 @@ kubectl get resizepolicy,sourcebinding,resizeproposal -n shop
 
 `ResizePolicy` shows when it last ran and a one-line summary: workloads checked, pull requests opened or updated, failures.
 
+The pull request's body lists each container's current and proposed values, and what the change adds up to across the workload's pods.
+
 `ResizeProposal`, one per workload, holds the proposed changes and where they stand:
 
 | Phase | Meaning |
@@ -166,6 +168,18 @@ When nothing in a pull request is recommended any more, the operator closes it. 
 A container named `init:<name>` in a proposal is an init container sized by the same setting as a regular container of the workload. It changes because the setting is shared, not because anything was recommended for it, so check that it still has enough.
 
 A workload with no proposal and no failing binding was skipped on purpose: it has no VPA recommendation yet, its VPA is younger than `minObservationDays`, the change is below `minChangePercent`, or nothing manages it and nobody wrote a binding.
+
+## Metrics
+
+The operator serves Prometheus metrics on port 8080, next to controller-runtime's own.
+
+| Metric | Meaning |
+| --- | --- |
+| `resizeback_policy_runs_total` | Policy runs that evaluated their workloads |
+| `resizeback_pull_requests_total` | Pull requests opened or updated. Dry runs are not counted |
+| `resizeback_workload_failures_total{reason}` | Workloads that could not be proposed for, by reason (`KeyRequired`, `Unsupported`, `Error`) |
+
+A rising `KeyRequired` count means bindings are waiting for you to name a values key or add a patch.
 
 ## Without the operator: the CLI
 

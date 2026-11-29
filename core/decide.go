@@ -33,9 +33,16 @@ func round(name string, v float64) float64 {
 	return math.Ceil(v/mi) * mi
 }
 
+// format writes a quantity the way people do: whole cores as 1 and 2, whole gibibytes as 1Gi.
 func format(name string, v float64) string {
 	if name == "cpu" {
+		if m := int64(v); m > 0 && m%1000 == 0 {
+			return fmt.Sprint(m / 1000)
+		}
 		return fmt.Sprintf("%dm", int64(v))
+	}
+	if n := int64(v / mi); n > 0 && n%1024 == 0 {
+		return fmt.Sprintf("%dGi", n/1024)
 	}
 	return fmt.Sprintf("%dMi", int64(v/mi))
 }

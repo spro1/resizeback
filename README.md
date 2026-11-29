@@ -96,6 +96,7 @@ All numbers are per-policy settings. Details: [docs/architecture.md](docs/archit
 | --- | --- |
 | [docs/usage.md](docs/usage.md) | Install, credentials, policies, bindings, reading results, the CLI |
 | [docs/architecture.md](docs/architecture.md) | How it is built, how edits are verified, where new CD tools and Git hosts plug in |
+| [docs/resolver.md](docs/resolver.md) | Supporting another CD tool: a walk through the Argo CD resolver |
 | [docs/demo.md](docs/demo.md) | A recorded run on three repositories, with the pull requests it opened |
 | [demo/](demo) | The sample applications used above |
 

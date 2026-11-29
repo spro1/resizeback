@@ -90,7 +90,7 @@ For CPU and memory separately:
 - Start from the recommended request, raised to the policy's lower bound.
 - A container with a limit and no request is treated as requesting its limit, which is what Kubernetes does. The request is then written; the limit stays.
 - Never go below the current request minus the decrease cap (CPU 50% and memory 25% by default; too little memory kills a pod, too little CPU slows it). A large reduction therefore takes several merged pull requests.
-- Round up to whole millicores or mebibytes.
+- Round up to whole millicores or mebibytes, and write whole cores and whole gibibytes as such (`2`, `3Gi`).
 - Drop the change when it is smaller than `minChangePercent`.
 - Limits are left alone by default, with two exceptions: a limit equal to its request moves with it, and a limit the new request would exceed is raised by the old ratio. With `limits.strategy: keepRatio`, limits always follow.
 
@@ -100,7 +100,7 @@ The format is decided by what is in the binding's path: a `kustomization.yaml` m
 
 ### The edit keeps the file as it was
 
-`core.Set` does not re-serialize YAML. It parses the file to find the line and column of the value, then splices the new text into the original bytes. Comments, blank lines, indentation, quoting and key order survive. After the splice both versions are parsed and compared: only the intended path may differ. Where the path crosses a list, the item is picked by its `name`, which is how a container is found in a manifest. Cases that cannot be edited this way with certainty are refused: adding a key inside a flow mapping, a value that is not a plain or quoted scalar on one line, a value that comes from an anchor.
+`core.Set` does not re-serialize YAML. It parses the file to find the line and column of the value, then splices the new text into the original bytes. Comments, blank lines, indentation, quoting and key order survive, and a comment after the value stays in its column. After the splice both versions are parsed and compared: only the intended path may differ. Where the path crosses a list, the item is picked by its `name`, which is how a container is found in a manifest. Cases that cannot be edited this way with certainty are refused: adding a key inside a flow mapping, a value that is not a plain or quoted scalar on one line, a value that comes from an anchor.
 
 ### Helm: finding the values key
 
@@ -114,7 +114,7 @@ A key given in the binding (`spec.containers[].resourcesPath`) skips detection. 
 
 ### Kustomize
 
-Every YAML file under the overlay directory that mentions a container of that name, whether a patch or the resource itself, is a candidate. Each is edited in turn and the overlay is built again; the first edit after which the build shows the wanted values is kept, the others are reverted. Because the build decides, `namePrefix` and similar transformations need no special handling. Files outside the binding's path, such as a shared base, are not touched. When the overlay has no patch for the container, the result is `KeyRequired`.
+Every YAML file under the overlay directory that mentions a container of that name, whether a patch or the resource itself, is a candidate. Files that the overlay's kustomization lists as patches are tried first, then the rest in name order. Each is edited in turn and the overlay is built again; the first edit after which the build shows the wanted values is kept, the others are reverted. Because the build decides, `namePrefix` and similar transformations need no special handling. Files outside the binding's path, such as a shared base, are not touched. When the overlay has no patch for the container, the result is `KeyRequired`.
 
 ### Plain manifests
 
@@ -165,7 +165,7 @@ type SourceResolver interface {
 }
 ```
 
-Its result is stored as a `SourceBinding`; everything after that is unaware of which tool produced it. Resolvers are enabled with `--resolvers`. The Argo CD resolver finds the Application from the tracking annotation on the workload, when that annotation names this workload, or from the `app.kubernetes.io/instance` label when the Application lists the workload among its resources (Helm puts the same label on its releases, so the label alone proves nothing). It reads repository, path, release name and values files from `spec.source`, and refuses Applications whose effective values are not all in files.
+Its result is stored as a `SourceBinding`; everything after that is unaware of which tool produced it. Resolvers are enabled with `--resolvers`. [resolver.md](resolver.md) walks through writing one. The Argo CD resolver finds the Application from the tracking annotation on the workload, when that annotation names this workload, or from the `app.kubernetes.io/instance` label when the Application lists the workload among its resources (Helm puts the same label on its releases, so the label alone proves nothing). It reads repository, path, release name and values files from `spec.source`, and refuses Applications whose effective values are not all in files.
 
 **A new source format** is added inside `core`, next to Helm and Kustomize in `Source.format`, `Source.render` and `Source.Apply`.
 

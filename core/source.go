@@ -20,6 +20,7 @@ import (
 	"helm.sh/helm/v3/pkg/registry"
 	"sigs.k8s.io/kustomize/api/krusty"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
+	"sigs.k8s.io/yaml"
 )
 
 var (
@@ -317,11 +318,26 @@ func (s Source) applyKustomize(root *os.Root, target Container, changes Changes)
 	if _, ok := before[target]; !ok {
 		return "", fmt.Errorf("%s is not in the kustomize build output", target)
 	}
-	var edited string
+	// Collect the files first, so that the ones the kustomization lists as patches are tried
+	// before the rest: when a patch and the resource it patches both sit under Path, the
+	// patch is where the overlay's author put the sizing.
+	type candidate struct {
+		file string
+		src  []byte
+	}
+	var files []candidate
 	err = s.eachYAML(root, true, func(file string, src []byte) bool {
+		files = append(files, candidate{file, src})
+		return true
+	})
+	patches := s.kustomizePatches(root)
+	sort.SliceStable(files, func(a, b int) bool { return patches[files[a].file] && !patches[files[b].file] })
+	var edited string
+	for _, f := range files {
+		file, src := f.file, f.src
 		docs, err := ManifestResources(src)
 		if err != nil {
-			return true
+			continue
 		}
 		var cands []Container
 		for inFile := range docs {
@@ -337,12 +353,14 @@ func (s Source) applyKustomize(root *os.Root, target Container, changes Changes)
 			}
 			if s.kustomizeConfirms(before, target, changes) {
 				edited = file
-				return false
+				break
 			}
 			root.WriteFile(file, src, 0o644) // revert: the edit had no effect or touched something else
 		}
-		return true
-	})
+		if edited != "" {
+			break
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -350,6 +368,38 @@ func (s Source) applyKustomize(root *os.Root, target Container, changes Changes)
 		return "", fmt.Errorf("%w: no file under %s sets the resources of %s; add a patch for this container there", ErrKeyRequired, path.Join(".", s.Path), target)
 	}
 	return edited, nil
+}
+
+// kustomizePatches returns the files that the kustomization in Path lists as patches,
+// as repository-relative paths.
+func (s Source) kustomizePatches(root *os.Root) map[string]bool {
+	out := map[string]bool{}
+	for _, name := range []string{"kustomization.yaml", "kustomization.yml", "Kustomization"} {
+		src, err := root.ReadFile(path.Join(".", s.Path, name))
+		if err != nil {
+			continue
+		}
+		var k struct {
+			Patches []struct {
+				Path string `json:"path"`
+			} `json:"patches"`
+			PatchesStrategicMerge []string `json:"patchesStrategicMerge"`
+		}
+		if yaml.Unmarshal(src, &k) != nil {
+			continue
+		}
+		for _, p := range k.Patches {
+			if p.Path != "" {
+				out[path.Join(".", s.Path, p.Path)] = true
+			}
+		}
+		for _, p := range k.PatchesStrategicMerge {
+			if !strings.Contains(p, "\n") { // an inline patch is not a file
+				out[path.Join(".", s.Path, p)] = true
+			}
+		}
+	}
+	return out
 }
 
 func (s Source) kustomizeConfirms(before map[Container]map[string]any, target Container, changes Changes) bool {

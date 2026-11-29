@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/robfig/cron/v3"
 	"github.com/spro1/resizeback/api/v1alpha1"
 	"github.com/spro1/resizeback/core"
@@ -25,11 +26,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -108,6 +111,7 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 type workload struct {
 	Kind string
 	metav1.ObjectMeta
+	Replicas int64 // pods the workload wants now; 0 when unknown
 }
 
 func (w workload) String() string { return w.Kind + "/" + w.Name }
@@ -135,6 +139,20 @@ func (p *plan) unchanged() bool {
 type runState struct {
 	repos  map[string]*repo  // repoURL@revision → checkout
 	tokens map[string]string // credential Secret → token
+}
+
+// Metrics, served on the manager's metrics endpoint.
+var (
+	runsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "resizeback_policy_runs_total", Help: "Policy runs that evaluated their workloads."})
+	pullRequestsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "resizeback_pull_requests_total", Help: "Pull requests opened or updated. Dry runs are not counted."})
+	failuresTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "resizeback_workload_failures_total", Help: "Workloads that could not be proposed for, by reason."}, []string{"reason"})
+)
+
+func init() {
+	metrics.Registry.MustRegister(runsTotal, pullRequestsTotal, failuresTotal)
 }
 
 var vpaGVK = schema.GroupVersionKind{Group: "autoscaling.k8s.io", Version: "v1", Kind: "VerticalPodAutoscalerList"}
@@ -195,6 +213,7 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 				results[sb] = err // reported on the binding below
 			} else if !errors.Is(err, ErrNotManaged) {
 				failed++
+				failuresTotal.WithLabelValues(failureReason(err)).Inc()
 				logger.Info("cannot locate the source", "workload", w.String(), "reason", err.Error())
 			}
 			continue
@@ -234,12 +253,8 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 		} else if err != nil {
 			failed++
 			logger.Info("cannot propose", "sourceBinding", sb.Name, "reason", err.Error())
-			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "Error", err.Error()
-			if errors.Is(err, core.ErrKeyRequired) {
-				cond.Reason = "KeyRequired"
-			} else if errors.Is(err, core.ErrUnsupported) {
-				cond.Reason = "Unsupported"
-			}
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, failureReason(err), err.Error()
+			failuresTotal.WithLabelValues(cond.Reason).Inc()
 		}
 		if meta.SetStatusCondition(&sb.Status.Conditions, cond) {
 			if err := r.Status().Update(status, sb); err != nil {
@@ -247,11 +262,25 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 			}
 		}
 	}
+	runsTotal.Inc()
 	verb := "opened or updated"
 	if pol.Spec.PullRequest.DryRun {
 		verb = "would be opened or updated (dry run)"
+	} else {
+		pullRequestsTotal.Add(float64(published))
 	}
 	return fmt.Sprintf("%d workloads checked, %d pull requests %s, %d failed", len(workloads), published, verb, failed), nil
+}
+
+// failureReason is the condition reason, and the metric label, for an error.
+func failureReason(err error) string {
+	switch {
+	case errors.Is(err, core.ErrKeyRequired):
+		return "KeyRequired"
+	case errors.Is(err, core.ErrUnsupported):
+		return "Unsupported"
+	}
+	return "Error"
 }
 
 // branch names the pull request a SourceBinding's workload goes into. Branches are
@@ -289,21 +318,21 @@ func (r *PolicyReconciler) workloads(ctx context.Context, ns string, sel labels.
 		return nil, err
 	}
 	for _, o := range deploys.Items {
-		out = append(out, workload{"Deployment", o.ObjectMeta})
+		out = append(out, workload{"Deployment", o.ObjectMeta, int64(ptr.Deref(o.Spec.Replicas, 1))})
 	}
 	var stss appsv1.StatefulSetList
 	if err := r.Reader.List(ctx, &stss, opts...); err != nil {
 		return nil, err
 	}
 	for _, o := range stss.Items {
-		out = append(out, workload{"StatefulSet", o.ObjectMeta})
+		out = append(out, workload{"StatefulSet", o.ObjectMeta, int64(ptr.Deref(o.Spec.Replicas, 1))})
 	}
 	var dss appsv1.DaemonSetList
 	if err := r.Reader.List(ctx, &dss, opts...); err != nil {
 		return nil, err
 	}
 	for _, o := range dss.Items {
-		out = append(out, workload{"DaemonSet", o.ObjectMeta})
+		out = append(out, workload{"DaemonSet", o.ObjectMeta, int64(o.Status.DesiredNumberScheduled)})
 	}
 	return out, nil
 }
@@ -715,9 +744,51 @@ func sortedContainers(m map[string]core.Changes) []string {
 	return out
 }
 
+// requestDelta sums what a plan changes in requests per pod: millicores and bytes.
+// Init containers are left out; they do not add to what a running pod requests.
+func requestDelta(p *plan) (cpu, memory int64) {
+	for _, c := range p.changes {
+		if strings.HasPrefix(c.Container, core.InitPrefix) || c.From == "" {
+			continue
+		}
+		from, err1 := resource.ParseQuantity(c.From)
+		to, err2 := resource.ParseQuantity(c.To)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		switch c.Field {
+		case "requests.cpu":
+			cpu += to.MilliValue() - from.MilliValue()
+		case "requests.memory":
+			memory += to.Value() - from.Value()
+		}
+	}
+	return cpu, memory
+}
+
+// deltaText words a change in requests: "CPU -500m, memory -256Mi". Empty when nothing moved.
+func deltaText(cpu, memory int64) string {
+	var parts []string
+	if cpu != 0 {
+		parts = append(parts, fmt.Sprintf("CPU %+dm", cpu))
+	}
+	if mib := memory / (1 << 20); mib != 0 {
+		parts = append(parts, fmt.Sprintf("memory %+dMi", mib))
+	}
+	return strings.Join(parts, ", ")
+}
+
 func prBody(plans []*plan) string {
 	var b strings.Builder
 	b.WriteString("Proposed resource changes, based on VerticalPodAutoscaler target recommendations.\n")
+	var totalCPU, totalMemory int64
+	for _, p := range plans {
+		cpu, memory := requestDelta(p)
+		totalCPU, totalMemory = totalCPU+cpu*p.w.Replicas, totalMemory+memory*p.w.Replicas
+	}
+	if total := deltaText(totalCPU, totalMemory); total != "" && len(plans) > 1 {
+		fmt.Fprintf(&b, "\nRequests in total, at the current replica counts: %s.\n", total)
+	}
 	for _, p := range plans {
 		fmt.Fprintf(&b, "\n### `%s` in `%s`\n\nSource of the recommendation: VerticalPodAutoscaler `%s`.\n\n", p.w, p.w.Namespace, p.vpa)
 		b.WriteString("| Container | Field | Current | Proposed |\n| --- | --- | --- | --- |\n")
@@ -729,6 +800,13 @@ func prBody(plans []*plan) string {
 			}
 			init = init || strings.HasPrefix(c.Container, core.InitPrefix)
 			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", c.Container, c.Field, from, c.To)
+		}
+		if cpu, memory := requestDelta(p); p.w.Replicas > 0 && deltaText(cpu, memory) != "" {
+			pods := "1 pod"
+			if p.w.Replicas != 1 {
+				pods = fmt.Sprintf("%d pods", p.w.Replicas)
+			}
+			fmt.Fprintf(&b, "\nRequests across %s: %s.\n", pods, deltaText(cpu*p.w.Replicas, memory*p.w.Replicas))
 		}
 		if init {
 			b.WriteString("\nContainers marked `init:` are init containers that the same setting sizes. No recommendation covers them; they change because the setting is shared. Check that they still have enough.\n")

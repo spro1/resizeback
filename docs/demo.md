@@ -144,7 +144,7 @@ Plain manifests: two files in one pull request, one of them in flow style inside
 
 ## The pull request body
 
-From the Helm repository:
+From the Helm repository. Later versions add a line with the total across the workload's pods.
 
 > Proposed resource changes, based on VerticalPodAutoscaler target recommendations.
 >

@@ -192,7 +192,17 @@ func splice(lines []string, v *yaml.Node, value string) (string, error) {
 	case v.Style != 0 || end > len(line) || line[start:end] != v.Value:
 		return "", fmt.Errorf("cannot parse the value on line %d", v.Line)
 	}
-	lines[v.Line-1] = line[:start] + value + line[end:]
+	// A comment after the value stays in its column: pad or trim the spaces before it by the
+	// change in length, keeping at least one.
+	tail := line[end:]
+	quote := ""
+	if v.Style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle) != 0 {
+		quote, tail = tail[:1], tail[1:]
+	}
+	if gap := len(tail) - len(strings.TrimLeft(tail, " ")); gap > 0 && strings.HasPrefix(tail[gap:], "#") {
+		tail = strings.Repeat(" ", max(1, gap-(len(value)-(end-start)))) + tail[gap:]
+	}
+	lines[v.Line-1] = line[:start] + value + quote + tail
 	return strings.Join(lines, ""), nil
 }
 
