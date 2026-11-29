@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>resizeback: VPA recommendations as pull requests</title>
+<meta name="description" content="A Kubernetes operator that writes resource recommendations back to Git as pull requests. It edits only the values, verifies by rendering, and refuses when unsure.">
+<meta property="og:title" content="resizeback: VPA recommendations as pull requests">
+<meta property="og:description" content="Your VPA knows the right size. Git never hears about it. resizeback opens the pull request.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://spro1.github.io/resizeback/">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+:root {
+  --paper: #f4f6f8;
+  --sheet: #ffffff;
+  --ink: #16202e;
+  --slate: #56637a;
+  --line: #d5dbe2;
+  --merge: #6e40c9;
+  --add: #1a6b35;
+  --add-bg: #e2f3e5;
+  --del: #a8261d;
+  --del-bg: #fbe8e6;
+  --text: "Schibsted Grotesk", system-ui, sans-serif;
+  --code: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 1.0625rem/1.6 var(--text);
+}
+a { color: var(--merge); text-underline-offset: 0.18em; }
+a:focus-visible, .button:focus-visible { outline: 3px solid var(--merge); outline-offset: 3px; }
+code, pre { font-family: var(--code); font-size: 0.9em; }
+p code, li code { background: #e9edf2; padding: 0.1em 0.35em; border-radius: 4px; }
+
+.wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.5rem; }
+.narrow { max-width: 44rem; }
+
+header.top { display: flex; justify-content: space-between; align-items: baseline; padding-top: 1.5rem; padding-bottom: 1.5rem; }
+header.top .name { font-weight: 800; font-size: 1.125rem; letter-spacing: -0.01em; color: var(--ink); text-decoration: none; }
+header.top nav a { margin-left: 1.5rem; color: var(--ink); text-decoration: none; }
+header.top nav a:hover { text-decoration: underline; }
+
+/* Hero: the pull request is the product, so the diff is the picture. */
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 3.5rem; align-items: center; padding-top: 3rem; padding-bottom: 5rem; }
+.hero h1 { font-size: clamp(2.3rem, 4.4vw, 3.5rem); line-height: 1.04; letter-spacing: -0.035em; font-weight: 800; margin: 0 0 1.5rem; }
+.hero h1 span { display: block; }
+.hero h1 .quiet { color: var(--slate); }
+.hero .lede { font-size: 1.1875rem; max-width: 34rem; margin: 0 0 2rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.75rem 1.25rem; align-items: center; }
+.button { display: inline-block; background: var(--merge); color: #fff; font-weight: 700; padding: 0.7rem 1.2rem; border-radius: 8px; text-decoration: none; }
+.button:hover { background: #5a32ab; }
+
+.pr { background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; box-shadow: 0 18px 40px -24px rgba(22, 32, 46, 0.45); }
+.pr-head { padding: 0.9rem 1.1rem; border-bottom: 1px solid var(--line); }
+.pr-title { font-weight: 700; margin: 0; }
+.pr-meta { margin: 0.2rem 0 0; color: var(--slate); font-size: 0.9rem; }
+.pr-file { font-family: var(--code); font-size: 0.8rem; color: var(--slate); padding: 0.55rem 1.1rem; background: var(--paper); border-bottom: 1px solid var(--line); }
+.diff { margin: 0; padding: 0.6rem 0; font-size: 0.8rem; line-height: 1.75; }
+.diff span { display: block; padding: 0 1.1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff .del { background: var(--del-bg); color: var(--del); }
+.diff .add { background: var(--add-bg); color: var(--add); }
+.diff .cm { color: var(--slate); }
+.pr-foot { padding: 0.8rem 1.1rem; border-top: 1px solid var(--line); color: var(--slate); font-size: 0.9rem; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .diff .add { animation: land 0.5s ease-out both; }
+  .diff .add:nth-of-type(1) { animation-delay: 0.9s; }
+  .diff .add + .add { animation-delay: 1.15s; }
+  @keyframes land { from { opacity: 0; transform: translateY(-0.4rem); } }
+}
+
+section { padding-top: 4rem; padding-bottom: 4rem; border-top: 1px solid var(--line); }
+h2 { font-size: clamp(1.6rem, 3vw, 2.25rem); line-height: 1.1; letter-spacing: -0.025em; font-weight: 800; margin: 0 0 1.25rem; }
+h3 { font-size: 1.125rem; font-weight: 700; margin: 0 0 0.35rem; }
+section p { margin: 0 0 1rem; }
+
+.steps { counter-reset: step; list-style: none; padding: 0; margin: 2rem 0 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; }
+.steps li { counter-increment: step; padding: 1rem 1.1rem 0 0; border-top: 3px solid var(--ink); margin-right: 0.5rem; font-size: 0.98rem; }
+.steps li::before { content: counter(step); display: block; font-weight: 800; font-size: 1.5rem; margin-bottom: 0.4rem; }
+.steps li:last-child { border-top-color: var(--merge); }
+.steps li:last-child::before { color: var(--merge); }
+
+.proof { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem; margin-top: 2rem; }
+.proof p { font-size: 0.98rem; }
+.checks { margin: 2rem 0 0; padding: 1.25rem 1.5rem; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; }
+.checks ul { margin: 0.5rem 0 0; padding-left: 1.2rem; }
+.checks li { margin-bottom: 0.3rem; }
+
+.cases { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2.5rem; margin-top: 2rem; }
+.cases article { border-left: 3px solid var(--del); padding-left: 1.25rem; }
+.cases p { font-size: 0.98rem; }
+
+.compare { width: 100%; border-collapse: collapse; margin-top: 1.5rem; font-size: 0.98rem; }
+.compare th, .compare td { text-align: left; padding: 0.7rem 1rem 0.7rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.compare th { font-weight: 700; }
+.compare tr:last-child td { font-weight: 700; border-bottom: 0; }
+
+pre.cmd { background: var(--ink); color: #e6ebf2; padding: 1.1rem 1.25rem; border-radius: 12px; overflow-x: auto; font-size: 0.86rem; line-height: 1.7; margin: 1.5rem 0; }
+pre.cmd .cm { color: #93a1b5; }
+.links { list-style: none; padding: 0; margin: 1.5rem 0 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem 2.5rem; }
+.links span { display: block; color: var(--slate); font-size: 0.94rem; }
+
+footer { border-top: 1px solid var(--line); padding-top: 2rem; padding-bottom: 3rem; color: var(--slate); font-size: 0.94rem; }
+
+@media (max-width: 56rem) {
+  .hero { grid-template-columns: 1fr; gap: 2.5rem; padding-top: 1.5rem; padding-bottom: 3.5rem; }
+  .steps { grid-template-columns: 1fr; }
+  .steps li { margin-right: 0; padding-bottom: 1rem; }
+  .proof, .cases, .links { grid-template-columns: 1fr; gap: 1.75rem; }
+  header.top nav a { margin-left: 1rem; }
+}
+</style>
+</head>
+<body>
+
+<header class="wrap top">
+  <a class="name" href="./">resizeback</a>
+  <nav aria-label="Project">
+    <a href="https://github.com/spro1/resizeback/blob/main/docs/usage.md">Docs</a>
+    <a href="https://github.com/spro1/resizeback">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<div class="wrap hero">
+  <div>
+    <h1><span>Your VPA knows the right size.</span><span class="quiet">Git never hears about it.</span></h1>
+    <p class="lede">resizeback is a Kubernetes operator that turns Vertical Pod Autoscaler recommendations into pull requests against the files that define your workloads. Nothing changes in the cluster until you merge.</p>
+    <div class="actions">
+      <a class="button" href="https://github.com/spro1/resizeback#try-it-in-five-minutes">Try it on kind in five minutes</a>
+      <a href="https://github.com/spro1/resizeback/releases/tag/v0.1.0">v0.1.0 release notes</a>
+    </div>
+  </div>
+
+  <div class="pr" role="img" aria-label="A pull request opened by resizeback. In values-prod.yaml, the api container's CPU request changes from 500m to 250m and its memory request from 512Mi to 384Mi. Comments and limits are untouched.">
+    <div class="pr-head">
+      <p class="pr-title">Right-size 2 workloads in shop</p>
+      <p class="pr-meta">resizeback wants to merge 2 commits into main</p>
+    </div>
+    <div class="pr-file">charts/shop/values-prod.yaml</div>
+    <pre class="diff" aria-hidden="true"><span> api:</span><span class="cm">   # Sized for the launch-day peak. Nobody has looked at it since.</span><span>   resources:</span><span>     requests:</span><span class="del">-      cpu: 500m      # per pod</span><span class="del">-      memory: 512Mi</span><span class="add">+      cpu: 250m      # per pod</span><span class="add">+      memory: 384Mi</span><span>     limits:</span><span>       cpu: "1"</span><span>       memory: 1Gi</span></pre>
+    <div class="pr-foot">A real pull request from the demo run. Two values changed; the comments, layout and limits did not.</div>
+  </div>
+</div>
+
+<section>
+  <div class="wrap">
+    <div class="narrow">
+      <h2>Recommendations that nobody applies</h2>
+      <p>The Vertical Pod Autoscaler measures what a workload uses and recommends requests to match. Under GitOps it cannot act on that: if it changes pods directly, the cluster drifts from Git and the CD tool puts the old values back.</p>
+      <p>So teams run VPA in <code>Off</code> mode. The numbers sit in a dashboard, someone is supposed to copy them into values files by hand, and the requests written on launch day stay for years.</p>
+      <p>resizeback does that last step and stops at a pull request.</p>
+    </div>
+    <ol class="steps">
+      <li>Read the namespace's workloads and their VPA recommendations, on a schedule.</li>
+      <li>Find where each workload lives in Git, through Argo CD or a binding you wrote.</li>
+      <li>Decide what to propose. One step never cuts CPU by more than half, or memory by more than a quarter.</li>
+      <li>Edit the file, render again, and check the result.</li>
+      <li>Open one pull request per application. You review and merge.</li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="narrow">
+      <h2>It opens a pull request only when it can prove the edit</h2>
+      <p>One wrong pull request costs more trust than a hundred skipped ones. The design follows from that.</p>
+    </div>
+    <div class="proof">
+      <div>
+        <h3>The key is found, not guessed</h3>
+        <p>Nothing in a Helm chart says which values key feeds which container. resizeback puts a marker value into every candidate key, renders the chart, and sees which container receives it. On 18 public charts this finds the key for 55 of 57 containers.</p>
+      </div>
+      <div>
+        <h3>The file is edited, not rewritten</h3>
+        <p>The YAML is never parsed and written back. The value is located and the new text is spliced into the original bytes, so comments, ordering and formatting survive.</p>
+      </div>
+      <div>
+        <h3>The result is rendered again</h3>
+        <p>After the edit, the chart, overlay or manifest is rendered a second time and compared with the first. Helm values, Kustomize patches and plain manifests all follow the same rule.</p>
+      </div>
+    </div>
+    <div class="checks narrow">
+      <strong>A pull request is opened only if the second render shows that</strong>
+      <ul>
+        <li>the target container has exactly the wanted values;</li>
+        <li>everything else in its resources is unchanged;</li>
+        <li>no other container moved, in any pod template, Jobs included;</li>
+        <li>no request exceeds its limit.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="narrow">
+      <h2>What it caught before the first release</h2>
+      <p>Both of these came from running against other people's repositories, not from tidy test fixtures. Each is now refused, with the reason shown on the workload.</p>
+    </div>
+    <div class="cases">
+      <article>
+        <h3>A sidecar that lost its limits</h3>
+        <p>In one set of charts, a TLS proxy sidecar takes a default of requests and limits when its values key is empty. Writing only requests into that key replaced the whole default, and the limits vanished from the rendered pod. The check now compares everything in the container's resources.</p>
+      </article>
+      <article>
+        <h3>Two files, one name</h3>
+        <p>A directory held the same Deployment twice, for dev and for prod. The current values were read from one file and the edit went to the other. Such a directory is refused, with a message asking to point at one environment.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap"><div class="narrow">
+    <h2>Where it fits</h2>
+    <p>It does not compute recommendations and does not replace the tools that do. It takes their output the last step.</p>
+    <table class="compare">
+      <thead><tr><th scope="col"></th><th scope="col">Changes the workload</th><th scope="col">Fits GitOps</th></tr></thead>
+      <tbody>
+        <tr><td>VPA in Auto mode</td><td>Directly, in the cluster</td><td>No: the cluster drifts from Git</td></tr>
+        <tr><td>VPA in Off mode, Goldilocks, KRR</td><td>No: they report, you edit</td><td>Yes, by hand</td></tr>
+        <tr><td>resizeback</td><td>Through a pull request</td><td>Yes</td></tr>
+      </tbody>
+    </table>
+  </div></div>
+</section>
+
+<section>
+  <div class="wrap"><div class="narrow">
+    <h2>Start in dry-run mode</h2>
+    <p>With <code>dryRun: true</code> on the policy, nothing is pushed. The operator records what it would propose, and you read it with <code>kubectl get resizeproposal</code>. Remove the flag when the proposals look right.</p>
+<pre class="cmd"><span class="cm"># From a checkout of the v0.1.0 tag</span>
+kubectl apply -f config/crd -f config/manager.yaml -f config/rbac
+kubectl -n resizeback-system set image deployment/resizeback \
+  operator=ghcr.io/spro1/resizeback:v0.1.0</pre>
+    <p>It is alpha. Today it supports Argo CD and GitHub, and proposes for Deployments, StatefulSets and DaemonSets. A Flux resolver and GitLab support are open for contribution.</p>
+    <ul class="links">
+      <li><a href="https://github.com/spro1/resizeback/blob/main/docs/usage.md">Usage guide</a><span>Install, credentials, policies, reading results</span></li>
+      <li><a href="https://github.com/spro1/resizeback/blob/main/docs/architecture.md">Architecture</a><span>How edits are verified, where adapters plug in</span></li>
+      <li><a href="https://github.com/spro1/resizeback/blob/main/docs/demo.md">A recorded run</a><span>Three source formats, the pull requests it opened</span></li>
+      <li><a href="https://github.com/spro1/resizeback/issues">Issues</a><span>Good first issues, and adapters that are wanted</span></li>
+    </ul>
+  </div></div>
+</section>
+</main>
+
+<footer class="wrap">
+  resizeback is open source under Apache 2.0. Source on <a href="https://github.com/spro1/resizeback">GitHub</a>.
+</footer>
+
+</body>
+</html>
