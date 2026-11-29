@@ -1,6 +1,6 @@
 module github.com/spro1/resizeback
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/robfig/cron/v3 v3.0.1
