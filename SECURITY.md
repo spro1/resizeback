@@ -16,5 +16,5 @@ Useful when judging whether something is a vulnerability:
 
 - It holds a Git credential with write access to contents and pull requests of the repositories it proposes to.
 - It renders Helm charts and Kustomize builds from those repositories, and downloads the chart dependencies and remote bases they name. Whoever can write to such a repository can make the operator fetch from hosts of their choice.
-- It accepts only `https://` repository URLs and opens files so that paths cannot leave the checkout.
+- It accepts only `https://` repository URLs. Paths cannot leave the checkout, and a repository with a symbolic link that points outside it is refused.
 - It never changes workloads in the cluster: it reads workloads, autoscalers and Argo CD Applications, reads Secrets in its own namespace only, and writes only its own custom resources, events and its leader-election lease.

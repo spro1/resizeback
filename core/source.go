@@ -13,6 +13,7 @@ import (
 
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart/loader"
+	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/cli"
 	"helm.sh/helm/v3/pkg/downloader"
 	"helm.sh/helm/v3/pkg/getter"
@@ -167,29 +168,55 @@ func (s Source) render(root *os.Root) (map[Container]map[string]any, error) {
 	return out, err
 }
 
-// chartDir returns the chart's directory, ready to load. Helm reads the chart with plain file
-// access and follows symbolic links, so a link out of the repository would let a template
-// read any file the process can (.Files.Get) and show it in a proposal. Such charts are refused.
-func (s Source) chartDir() (string, error) {
+// inRoot reports whether p, after resolving symbolic links, is inside the repository.
+func (s Source) inRoot(p string) bool {
 	rootDir, err := filepath.EvalSymlinks(s.Root)
 	if err != nil {
+		return false
+	}
+	to, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rootDir, to)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// checkLinks refuses a repository that contains a symbolic link to somewhere outside it.
+// Helm and Kustomize read with plain file access and follow links, so such a link would let
+// a template read any file the process can (.Files.Get) and show it in a proposal. The whole
+// repository is checked, not only Path: a link inside Path may lead to a directory elsewhere
+// in the repository that holds the link out.
+// shortcut: walks the repository on every render; cache per checkout if large repositories make it slow
+func (s Source) checkLinks() error {
+	return filepath.WalkDir(s.Root, func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case d.IsDir() && d.Name() == ".git":
+			return fs.SkipDir
+		case d.Type()&fs.ModeSymlink != 0 && !s.inRoot(p):
+			return fmt.Errorf("%w: %s is a symbolic link that leaves the repository", ErrUnsupported, strings.TrimPrefix(p, s.Root))
+		}
+		return nil
+	})
+}
+
+// chartDir returns the chart's directory, ready to load.
+func (s Source) chartDir() (string, error) {
+	if err := s.checkLinks(); err != nil {
 		return "", err
 	}
 	dir := filepath.Join(s.Root, s.Path)
-	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.Type()&fs.ModeSymlink == 0 {
-			return err
-		}
-		to, err := filepath.EvalSymlinks(p)
-		if rel, relErr := filepath.Rel(rootDir, to); err != nil || relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("%w: %s is a symbolic link that leaves the repository", ErrUnsupported, strings.TrimPrefix(p, s.Root))
-		}
-		// shortcut: a link to a directory inside the repository is not walked into, so links
-		// inside it are not checked; refuse all links under the chart if that ever matters
-		return nil
-	})
+	// A file:// dependency is packaged from wherever it points, which must be this repository too.
+	meta, err := chartutil.LoadChartfile(filepath.Join(dir, "Chart.yaml"))
 	if err != nil {
 		return "", err
+	}
+	for _, dep := range meta.Dependencies {
+		if local, ok := strings.CutPrefix(dep.Repository, "file://"); ok && (filepath.IsAbs(local) || !s.inRoot(filepath.Join(dir, local))) {
+			return "", fmt.Errorf("%w: chart dependency %s is outside the repository (%s)", ErrUnsupported, dep.Name, dep.Repository)
+		}
 	}
 	return dir, EnsureDependencies(dir)
 }
@@ -259,6 +286,9 @@ func (s Source) eachYAML(root *os.Root, recursive bool, fn func(file string, src
 
 // renderKustomize builds the kustomization.
 func (s Source) renderKustomize() (map[Container]map[string]any, error) {
+	if err := s.checkLinks(); err != nil {
+		return nil, err
+	}
 	// shortcut: remote bases are fetched as kustomize does by default; forbid them here if the
 	// operator must not reach hosts named by repository content
 	m, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), filepath.Join(s.Root, s.Path))

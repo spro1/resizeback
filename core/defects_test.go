@@ -52,6 +52,34 @@ func TestChartSymlinkOutOfRepository(t *testing.T) {
 	}
 }
 
+// The link out can sit behind a link that stays inside, or behind a file:// dependency.
+func TestChartLinkOutBehindSomethingElse(t *testing.T) {
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "secret"), []byte("123m"), 0o600)
+	chart := map[string]string{
+		"chart/Chart.yaml":            "apiVersion: v2\nname: c\nversion: 0.1.0\n",
+		"chart/values.yaml":           "{}\n",
+		"chart/templates/deploy.yaml": strings.Replace(deployment, "CPU", `{{ .Files.Get "d/tok" }}`, 1),
+		"inside/keep":                 "",
+	}
+	repo := t.TempDir()
+	write(t, repo, chart)
+	if os.Symlink(filepath.Join(repo, "inside"), filepath.Join(repo, "chart", "d")) != nil {
+		t.Skip("cannot create symlinks here")
+	}
+	os.Symlink(filepath.Join(outside, "secret"), filepath.Join(repo, "inside", "tok"))
+	if _, err := (Source{Root: repo, Path: "chart"}).Current("Deployment", "api"); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("nested link: %v", err)
+	}
+
+	repo = t.TempDir()
+	chart["chart/Chart.yaml"] += "dependencies:\n  - name: evil\n    version: 0.1.0\n    repository: file://" + outside + "\n"
+	write(t, repo, chart)
+	if _, err := (Source{Root: repo, Path: "chart"}).Current("Deployment", "api"); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("file:// dependency outside the repository: %v", err)
+	}
+}
+
 // Reading one file and editing another would propose a change to the wrong environment.
 func TestManifestDefinedTwice(t *testing.T) {
 	repo := t.TempDir()
@@ -117,7 +145,8 @@ func TestDecideLimitOnly(t *testing.T) {
 	cur := map[string]any{"limits": map[string]any{"cpu": "2", "memory": "1Gi"}}
 	rec := map[string]resource.Quantity{"cpu": resource.MustParse("100m"), "memory": resource.MustParse("100Mi")}
 	got := Decide(cur, rec, nil, Params{MinChange: 15, MaxDecrease: 50, MaxMemoryDecrease: 25})
-	if got["requests.cpu"] != "1000m" || got["requests.memory"] != "768Mi" {
+	// The limit stays: it was written on purpose, and lowering it to a recommendation risks an OOM kill.
+	if len(got) != 2 || got["requests.cpu"] != "1000m" || got["requests.memory"] != "768Mi" {
 		t.Errorf("got %v", got)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -360,7 +361,7 @@ func TestArgoCDUnsupported(t *testing.T) {
 			"metadata": map[string]any{"name": "shop", "namespace": "argocd"}, "spec": source,
 		}}
 		c := fake.NewClientBuilder().WithObjects(app).Build()
-		_, err := ArgoCD{Reader: c, Namespace: "argocd"}.Resolve(context.Background(), metav1.ObjectMeta{Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:shop/api"}})
+		_, err := ArgoCD{Reader: c, Namespace: "argocd"}.Resolve(context.Background(), metav1.ObjectMeta{Name: "api", Namespace: "shop", Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:shop/api"}})
 		if err == nil || !strings.Contains(err.Error(), core.ErrUnsupported.Error()) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -423,5 +424,64 @@ func TestToken(t *testing.T) {
 	}
 	if minted != 1 {
 		t.Errorf("installation token should be minted once per run, got %d", minted)
+	}
+}
+
+// Helm puts app.kubernetes.io/instance on its releases too, so the label alone must not
+// bind a workload to an Application of the same name.
+func TestArgoCDInstanceLabel(t *testing.T) {
+	app := func(resources []any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+			"metadata": map[string]any{"name": "shop", "namespace": "argocd"},
+			"spec":     map[string]any{"source": map[string]any{"repoURL": "https://github.com/acme/deploy", "path": "charts/shop"}},
+			"status":   map[string]any{"resources": resources},
+		}}
+	}
+	w := metav1.ObjectMeta{Name: "api", Namespace: "shop", Labels: map[string]string{"app.kubernetes.io/instance": "shop"}}
+	c := fake.NewClientBuilder().WithObjects(app(nil)).Build()
+	if _, err := (ArgoCD{Reader: c, Namespace: "argocd"}).Resolve(context.Background(), w); !errors.Is(err, ErrNotManaged) {
+		t.Errorf("not among the Application's resources: %v", err)
+	}
+	c = fake.NewClientBuilder().WithObjects(app([]any{map[string]any{"group": "apps", "kind": "Deployment", "namespace": "shop", "name": "api"}})).Build()
+	if loc, err := (ArgoCD{Reader: c, Namespace: "argocd"}).Resolve(context.Background(), w); err != nil || loc.Application != "shop" {
+		t.Errorf("listed by the Application: %v %v", loc, err)
+	}
+}
+
+// The tracking annotation can be copied onto any object. It counts only when it names the workload.
+func TestArgoCDTrackingIDOfAnotherWorkload(t *testing.T) {
+	app := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+		"metadata": map[string]any{"name": "shop", "namespace": "argocd"},
+		"spec":     map[string]any{"source": map[string]any{"repoURL": "https://github.com/acme/deploy", "path": "charts/shop"}},
+	}}
+	c := fake.NewClientBuilder().WithObjects(app).Build()
+	w := metav1.ObjectMeta{Name: "unrelated", Namespace: "other", Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:shop/api"}}
+	if _, err := (ArgoCD{Reader: c, Namespace: "argocd"}).Resolve(context.Background(), w); !errors.Is(err, ErrNotManaged) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// A binding written by hand wins, whatever order the two are listed in.
+func TestManualBindingWins(t *testing.T) {
+	target := v1alpha1.TargetRef{Kind: "Deployment", Name: "api"}
+	manual := v1alpha1.SourceBinding{ObjectMeta: metav1.ObjectMeta{Name: "api"}, Spec: v1alpha1.SourceBindingSpec{TargetRef: target}}
+	found := v1alpha1.SourceBinding{ObjectMeta: metav1.ObjectMeta{Name: "deployment-api", Labels: map[string]string{v1alpha1.DiscoveredByLabel: "argocd"}}, Spec: v1alpha1.SourceBindingSpec{TargetRef: target}}
+	w := workload{Kind: "Deployment", ObjectMeta: metav1.ObjectMeta{Name: "api"}}
+	for _, list := range [][]v1alpha1.SourceBinding{{manual, found}, {found, manual}} {
+		if sb, err := (&PolicyReconciler{}).binding(context.Background(), list, w); err != nil || sb.Name != "api" {
+			t.Errorf("got %v %v", sb, err)
+		}
+	}
+}
+
+func TestBranchIsAValidRef(t *testing.T) {
+	pol := &v1alpha1.ResizePolicy{ObjectMeta: metav1.ObjectMeta{Name: "nightly.lock"}}
+	sb := &v1alpha1.SourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "api", Labels: map[string]string{v1alpha1.ApplicationLabel: "a..b"}}}
+	sb.Spec.Git.Revision = "{x}~1"
+	name := branch("", pol, sb)
+	if out, err := exec.Command("git", "check-ref-format", "refs/heads/"+name).CombinedOutput(); err != nil {
+		t.Errorf("%s: %v %s", name, err, out)
 	}
 }

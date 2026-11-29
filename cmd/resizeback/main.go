@@ -36,8 +36,9 @@ func run(cmd string, args []string, out io.Writer) error {
 	case "detect":
 		chart := fs.String("chart", "", "chart directory or .tgz")
 		values := fs.String("values", "", "values file")
+		release := fs.String("release", "", "Helm release name; workload names depend on it")
 		fs.Parse(args)
-		return detect(out, *chart, *values)
+		return detect(out, *chart, *values, *release)
 	case "set":
 		chart := fs.String("chart", "", "chart directory or .tgz")
 		values := fs.String("values", "", "values file to edit")
@@ -45,8 +46,9 @@ func run(cmd string, args []string, out io.Writer) error {
 		container := fs.String("container", "", "container name")
 		cpu := fs.String("cpu", "", "new CPU request")
 		memory := fs.String("memory", "", "new memory request")
+		release := fs.String("release", "", "Helm release name; workload names depend on it")
 		fs.Parse(args)
-		return set(*chart, *values, *workload, *container, *cpu, *memory)
+		return set(*chart, *values, *workload, *container, *cpu, *memory, *release)
 	case "krr":
 		file := fs.String("f", "", "KRR result, from `krr simple -f json`")
 		repo := fs.String("repo", ".", "repository checkout")
@@ -68,7 +70,7 @@ func run(cmd string, args []string, out io.Writer) error {
 	return fmt.Errorf("unknown command %q", cmd)
 }
 
-func detect(out io.Writer, chart, values string) error {
+func detect(out io.Writer, chart, values, release string) error {
 	vals := map[string]any{}
 	if values != "" {
 		src, err := os.ReadFile(values)
@@ -79,13 +81,20 @@ func detect(out io.Writer, chart, values string) error {
 			return err
 		}
 	}
-	found, err := core.Detect(chart, vals, core.Release{})
+	found, err := core.Detect(chart, vals, core.Release{Name: release})
 	if err != nil {
 		return err
 	}
 	cts := make([]core.Container, 0, len(found))
 	for ct := range found {
-		cts = append(cts, ct)
+		// Only what proposals are made for. Jobs, test Pods and init containers are rendered
+		// too, but only so that a key they share with a target shows up as SHARED.
+		switch ct.Kind {
+		case "Deployment", "StatefulSet", "DaemonSet":
+			if !strings.HasPrefix(ct.Container, core.InitPrefix) {
+				cts = append(cts, ct)
+			}
+		}
 	}
 	sort.Slice(cts, func(a, b int) bool { return cts[a].String() < cts[b].String() })
 	ok := 0
@@ -105,7 +114,7 @@ func detect(out io.Writer, chart, values string) error {
 	return nil
 }
 
-func set(chart, values, workload, container, cpu, memory string) error {
+func set(chart, values, workload, container, cpu, memory, release string) error {
 	kind, name, ok := strings.Cut(workload, "/")
 	if !ok || values == "" || container == "" || cpu == "" && memory == "" {
 		return fmt.Errorf("need -values, -workload Kind/name, -container, and -cpu or -memory")
@@ -121,7 +130,7 @@ func set(chart, values, workload, container, cpu, memory string) error {
 	if memory != "" {
 		req["requests.memory"] = memory
 	}
-	out, err := core.Apply(chart, nil, src, core.Release{}, core.Container{Kind: kind, Name: name, Container: container}, nil, req)
+	out, err := core.Apply(chart, nil, src, core.Release{Name: release}, core.Container{Kind: kind, Name: name, Container: container}, nil, req)
 	if err != nil {
 		return err
 	}
@@ -182,10 +191,17 @@ func krr(out io.Writer, file string, src core.Source, namespace string, p core.P
 	}
 	current := map[string]map[string]map[string]any{} // workload → container → resources
 	var failed int
+	from := map[core.Container]string{} // container → namespace of the scan applied to it
 	for _, s := range scans {
 		if namespace != "" && s.Namespace != namespace {
 			continue
 		}
+		// A source describes one namespace. Two scans for the same container would be applied
+		// on top of each other.
+		if ns, seen := from[s.Container]; seen {
+			return fmt.Errorf("%s is in the result for namespaces %s and %s; pass -namespace", s.Container, ns, s.Namespace)
+		}
+		from[s.Container] = s.Namespace
 		key := s.Kind + "/" + s.Name
 		if _, ok := current[key]; !ok {
 			var err error

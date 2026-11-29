@@ -69,7 +69,8 @@ func Decide(cur map[string]any, rec map[string]resource.Quantity, skip map[strin
 		}
 		req, hasReq := quantityAt(cur, "requests", name)
 		lim, hasLim := quantityAt(cur, "limits", name)
-		if !hasReq && hasLim { // Kubernetes defaults the request to the limit
+		implicit := !hasReq && hasLim // Kubernetes defaults the request to the limit
+		if implicit {
 			req, hasReq = lim, true
 		}
 		if hasReq {
@@ -86,6 +87,7 @@ func Decide(cur map[string]any, rec map[string]resource.Quantity, skip map[strin
 		}
 		newLim := lim
 		switch {
+		case implicit: // only the request was missing: write it and leave the limit where it is
 		case hasReq && lim == req: // request == limit moves together
 			newLim = want
 		case hasReq && req > 0 && (p.KeepRatio || want > lim):

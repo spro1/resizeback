@@ -48,7 +48,8 @@ func (a ArgoCD) Resolve(ctx context.Context, w metav1.ObjectMeta) (*SourceLocati
 	// namespaces), otherwise the instance label.
 	ns, name := a.Namespace, w.Labels["app.kubernetes.io/instance"]
 	byLabel := true
-	if id := w.Annotations["argocd.argoproj.io/tracking-id"]; id != "" {
+	// The annotation can be copied onto anything; believe it only when it names this workload.
+	if id := w.Annotations["argocd.argoproj.io/tracking-id"]; strings.HasSuffix(id, ":"+w.Namespace+"/"+w.Name) {
 		byLabel = false
 		name, _, _ = strings.Cut(id, ":")
 		if appNS, appName, ok := strings.Cut(name, "_"); ok {

@@ -50,7 +50,7 @@ kubectl apply -f config/crd -f config/manager.yaml -f config/rbac
 # A demo workload, and a VPA that only recommends.
 kubectl apply -k demo/kustomize/overlays/prod
 kubectl apply -f config/demo/vpa.yaml
-kubectl wait --for=jsonpath='{.status.recommendation}' vpa/prod-web --timeout=5m   # about a minute
+kubectl wait --for=condition=RecommendationProvided vpa/prod-web --timeout=5m   # about a minute
 
 # Where the workload lives in Git, and a dry-run policy.
 kubectl apply -f config/demo/policy.yaml
@@ -115,7 +115,7 @@ The same logic is available as a CLI for CI or a quick look, and as a Go package
 
 ```sh
 go build ./cmd/resizeback
-./resizeback detect -chart demo/helm/charts/shop -values demo/helm/charts/shop/values-prod.yaml
+./resizeback detect -chart demo/helm/charts/shop -values demo/helm/charts/shop/values-prod.yaml -release shop
 ```
 
 ```go
@@ -132,13 +132,13 @@ file, err := src.Apply(core.Container{Kind: "Deployment", Name: "api", Container
 
 ## Not supported yet
 
-Flux, GitLab, Argo CD multi-source Applications, ApplicationSets and inline Helm values, charts pulled from a Helm repository, Kustomize overlays that have no patch for the container, CronJobs and init containers. See the [roadmap](ROADMAP.md).
+Flux, GitLab, Argo CD multi-source Applications, ApplicationSets and inline Helm values, charts pulled from a Helm repository, Kustomize overlays where nothing under the overlay sets the container's resources, CronJobs and init containers. See the [roadmap](ROADMAP.md).
 
 ## Security
 
 - The operator holds a Git credential that can write contents and pull requests. Prefer a GitHub App installed only on the deployment repositories.
 - Rendering runs Helm templates and Kustomize builds from the repositories it is pointed at, and downloads the chart dependencies and remote bases they name.
-- Only `https://` repository URLs are accepted, and files are opened so that paths cannot leave the checkout.
+- Only `https://` repository URLs are accepted. Paths cannot leave the checkout, and a repository with a symbolic link that points outside it is refused.
 
 More in the [architecture document](docs/architecture.md#security-model). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 

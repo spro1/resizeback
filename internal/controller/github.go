@@ -114,14 +114,21 @@ func (g *github) addLabels(ctx context.Context, number int, labels []string) err
 	return g.do(ctx, "POST", fmt.Sprintf("/issues/%d/labels", number), map[string][]string{"labels": labels}, &ignored)
 }
 
-// state returns the current state of a pull request given its URL (.../pull/123).
+// state returns the current state of a pull request given its URL (.../owner/repo/pull/123).
+// Owner and repository come from the URL, not from the binding: the binding may have moved,
+// and the number means nothing in another repository.
 func (g *github) state(ctx context.Context, prURL string) (pullRequest, error) {
 	var pr pullRequest
-	number := prURL[strings.LastIndex(prURL, "/")+1:]
-	if number == "" || strings.Trim(number, "0123456789") != "" {
+	u, err := url.Parse(prURL)
+	if err != nil {
+		return pr, err
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	n := len(parts)
+	if n < 4 || parts[n-2] != "pull" || parts[n-1] == "" || strings.Trim(parts[n-1], "0123456789") != "" {
 		return pr, fmt.Errorf("cannot parse pull request URL %q", prURL)
 	}
-	return pr, g.do(ctx, "GET", "/pulls/"+number, nil, &pr)
+	return pr, call(ctx, "GET", fmt.Sprintf("%s/repos/%s/%s/pulls/%s", g.api, parts[n-4], parts[n-3], parts[n-1]), g.token, nil, &pr)
 }
 
 // appToken exchanges GitHub App credentials for a short-lived installation token.

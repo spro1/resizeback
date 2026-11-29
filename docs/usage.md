@@ -30,7 +30,7 @@ Operator flags, set in `config/manager.yaml`:
 | --- | --- | --- |
 | `--resolvers` | `argocd` | CD tools to ask where a workload comes from, comma separated. Empty: only bindings written by hand |
 | `--argocd-namespace` | `argocd` | Where Argo CD Applications live |
-| `--cluster-name` | empty | Goes into branch names (`resizeback/[<cluster>/]<namespace>/<policy>/<group>`). Set a different one per cluster when several clusters propose to the same repository; branches are force-pushed |
+| `--cluster-name` | empty | Goes into branch names (`resizeback/[<cluster>/]<namespace>/<policy>/<group>[@<revision>]`). Set a different one per cluster when several clusters propose to the same repository; branches are force-pushed |
 | `--github-api-url` | derived from the repository host | For GitHub Enterprise Server behind an unusual URL |
 | `--leader-elect` | off (on in the manifest) | Needed with more than one replica |
 
@@ -103,13 +103,15 @@ The values shown are the defaults, except `bounds`, `labels` and `dryRun`, which
 
 **Limits** are left alone with `requestsOnly`, with two exceptions: a limit equal to its request moves with it, and a limit the new request would exceed is raised. `keepRatio` always scales limits with requests.
 
+**One policy per workload.** Two policies whose selectors overlap would each open a pull request for the same workload.
+
 **An HPA on CPU utilization** makes the operator leave that workload's CPU request alone, because changing the request changes when the HPA scales. The same holds for memory.
 
 ## Tell it where a workload comes from
 
 With Argo CD, you usually do nothing. The operator finds the Application that manages a workload and creates a `SourceBinding` from its `spec.source`. When the Application is deleted, the binding is no longer used. Supported: one source, a chart or directory in a Git repository, values in files.
 
-Otherwise, or when detection gets it wrong, write the binding yourself. A binding without the `resizeback.io/discovered-by` label is yours and is never overwritten.
+Otherwise, or when detection gets it wrong, write the binding yourself. A binding without the `resizeback.io/discovered-by` label is yours: it is never overwritten, and it wins over a discovered one for the same workload.
 
 ```yaml
 apiVersion: resizeback.io/v1alpha1
@@ -133,7 +135,7 @@ spec:
       resourcesPath: api.resources
 ```
 
-For Kustomize, `path` is the overlay directory, and the overlay needs a patch that sets the container's resources; that patch is what gets edited. For plain manifests, `path` is the directory holding the file.
+For Kustomize, `path` is the overlay directory. A file under it has to set the container's resources, usually a patch; that file is what gets edited. A shared base outside the directory is never touched. For plain manifests, `path` is the directory holding the file.
 
 ## Read the results
 
@@ -152,12 +154,13 @@ kubectl get resizepolicy,sourcebinding,resizeproposal -n shop
 | `Merged` | Merged. The next run proposes again if there is still a difference |
 | `Closed` | Closed without merging. No new proposal for `snoozeOnCloseDays` |
 
-`SourceBinding` has a `Ready` condition. When it is false, the reason says what to do:
+`SourceBinding` has a `Ready` condition. When it is false, the reason says what to do. (A workload that Argo CD manages in a way that is not supported has no binding yet to carry the reason; it is counted as failed in the policy's summary and explained in the operator's log.)
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
 | `KeyRequired` | The place that sets the container's resources could not be determined with certainty: no Helm values key reaches only this container, the Kustomize overlay has no patch for it, or two manifest files define the workload | Name the key in `spec.containers`, add a patch to the overlay, or point `path` at the directory of one environment |
 | `Unsupported` | The layout is not handled: multiple sources, a chart from a Helm repository, inline Helm values or Kustomize patches, a revision that is not a branch, a non-`https` URL, a chart with a symbolic link out of the repository | Write a binding by hand that points at the files, if they are in Git |
+| `NotManaged` | The binding was discovered through a CD tool, and no application manages the workload any more | Delete the binding, or write one by hand |
 | `Error` | Anything else; the message has the details. Common: the edit would change something besides the wanted values (another container, a Job or an init container fed by the same values key, or the container's own limits), or a request would exceed its limit | Often fixed by writing the container's full resources in the edited file, or by giving the container its own values key |
 
 A workload with no proposal and no failing binding was skipped on purpose: it has no VPA recommendation yet, its VPA is younger than `minObservationDays`, the change is below `minChangePercent`, or nothing manages it and nobody wrote a binding.
@@ -168,24 +171,27 @@ The same logic runs on a checkout, for CI or a quick look. Build it with `go bui
 
 ```sh
 # Which Helm values key sets each container's resources?
-resizeback detect -chart charts/shop -values charts/shop/values-prod.yaml
+resizeback detect -chart demo/helm/charts/shop -values demo/helm/charts/shop/values-prod.yaml -release shop
 
 # Change one container and verify by rendering.
-resizeback set -chart charts/shop -values charts/shop/values-prod.yaml \
-  -workload Deployment/api -container api -cpu 200m -memory 640Mi
+resizeback set -chart demo/helm/charts/shop -values demo/helm/charts/shop/values-prod.yaml -release shop \
+  -workload Deployment/shop-api -container api -cpu 200m -memory 640Mi
 
 # Apply a KRR result to a checkout. Works for Helm, Kustomize and plain manifests.
 krr simple -f json > krr.json
-resizeback krr -f krr.json -repo . -path charts/shop -values values.yaml,values-prod.yaml -release shop
+resizeback krr -f krr.json -namespace shop -repo . -path demo/helm/charts/shop \
+  -values values.yaml,values-prod.yaml -release shop
 ```
 
-`krr` applies the same thresholds as a policy (`-min-change`, `-max-decrease`, `-max-memory-decrease`) and leaves the edited files in the working tree for you to commit.
+Workload names in a chart depend on the release name, so pass the real one with `-release`.
+
+`krr` applies the same thresholds as a policy (`-min-change`, `-max-decrease`, `-max-memory-decrease`) and leaves the edited files in the working tree for you to commit. A source describes one namespace: pass `-namespace` when the KRR result covers several.
 
 ## Not supported yet
 
 - CD tools other than Argo CD (Flux is planned), and Git hosts other than GitHub
 - Argo CD: multi-source Applications, ApplicationSets, inline Helm values, charts pulled from a Helm repository
-- Kustomize overlays that have no patch for the container
+- Kustomize overlays where no file under the overlay directory sets the container's resources (a patch is not created for you)
 - CronJobs and init containers
 
 See the [roadmap](../ROADMAP.md).

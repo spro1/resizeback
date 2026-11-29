@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -86,11 +87,7 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{RequeueAfter: next.Sub(now)}, nil
 		}
 	}
-	// shortcut: one deadline for the whole run, so a stalled Git host cannot block the only
-	// worker forever; make it a flag if a namespace legitimately needs longer
-	runCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
-	msg, err := r.run(runCtx, &pol, now)
+	msg, err := r.run(ctx, &pol, now)
 	pol.Status.Message = msg
 	if err != nil { // nothing was evaluated: say why and retry with backoff instead of waiting for the schedule
 		pol.Status.Message = err.Error()
@@ -169,6 +166,12 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 		return "", fmt.Errorf("cannot list SourceBindings: %w", err)
 	}
 
+	// shortcut: one deadline for all Git and GitHub work of the run, so a stalled host cannot
+	// block the only worker forever; make it a flag if a namespace legitimately needs longer.
+	// Status writes use the caller's context, so the outcome is still recorded after it.
+	status := ctx
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
 	st := &runState{repos: map[string]*repo{}, tokens: map[string]string{}}
 	defer func() {
 		for _, rp := range st.repos {
@@ -186,8 +189,12 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 		}
 		sb, err := r.binding(ctx, bindings.Items, w)
 		if err != nil {
-			failed++
-			logger.Info("cannot locate the source", "workload", w.String(), "reason", err.Error())
+			if sb != nil {
+				results[sb] = err // reported on the binding below
+			} else if !errors.Is(err, ErrNotManaged) {
+				failed++
+				logger.Info("cannot locate the source", "workload", w.String(), "reason", err.Error())
+			}
 			continue
 		}
 		if sb == nil { // no CD tool manages it and nobody wrote a SourceBinding
@@ -220,7 +227,9 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 
 	for sb, err := range results {
 		cond := metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Resolved"}
-		if err != nil {
+		if errors.Is(err, ErrNotManaged) { // not a failure: there is nothing to propose for
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "NotManaged", "no CD application manages this workload any more; delete this binding or write one by hand"
+		} else if err != nil {
 			failed++
 			logger.Info("cannot propose", "sourceBinding", sb.Name, "reason", err.Error())
 			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "Error", err.Error()
@@ -231,7 +240,7 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 			}
 		}
 		if meta.SetStatusCondition(&sb.Status.Conditions, cond) {
-			if err := r.Status().Update(ctx, sb); err != nil {
+			if err := r.Status().Update(status, sb); err != nil {
 				logger.Error(err, "cannot update SourceBinding status", "name", sb.Name)
 			}
 		}
@@ -263,8 +272,12 @@ func branch(cluster string, pol *v1alpha1.ResizePolicy, sb *v1alpha1.SourceBindi
 	if rev := sb.Spec.Git.Revision; rev != "" && rev != "HEAD" {
 		name += "@" + rev
 	}
-	return name
+	// Labels and revisions can hold what a ref name cannot ("..", "@{", a ".lock" ending).
+	name = refUnsafe.ReplaceAllString(name, "-")
+	return strings.TrimRight(name, "./")
 }
+
+var refUnsafe = regexp.MustCompile(`[^A-Za-z0-9._/@-]|\.\.+|@\{|\.lock(/|$)|/\.|//+`)
 
 func (r *PolicyReconciler) workloads(ctx context.Context, ns string, sel labels.Selector) ([]workload, error) {
 	opts := []client.ListOption{client.InNamespace(ns), client.MatchingLabelsSelector{Selector: sel}}
@@ -350,10 +363,11 @@ func (r *PolicyReconciler) binding(ctx context.Context, existing []v1alpha1.Sour
 	for i := range existing {
 		if ref := existing[i].Spec.TargetRef; ref.Kind == w.Kind && ref.Name == w.Name {
 			sb = &existing[i]
+			// One written by hand wins over a discovered one for the same workload.
+			if by := sb.Labels[v1alpha1.DiscoveredByLabel]; by == "" || by == "manual" {
+				return sb, nil
+			}
 		}
-	}
-	if sb != nil && (sb.Labels[v1alpha1.DiscoveredByLabel] == "" || sb.Labels[v1alpha1.DiscoveredByLabel] == "manual") {
-		return sb, nil
 	}
 	for _, res := range r.Resolvers {
 		loc, err := res.Resolve(ctx, w.ObjectMeta)
@@ -361,7 +375,7 @@ func (r *PolicyReconciler) binding(ctx context.Context, existing []v1alpha1.Sour
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return sb, err // with the binding, if there is one, so the reason can be shown on it
 		}
 		spec := v1alpha1.SourceBindingSpec{
 			TargetRef: v1alpha1.TargetRef{Kind: w.Kind, Name: w.Name},
@@ -385,7 +399,10 @@ func (r *PolicyReconciler) binding(ctx context.Context, existing []v1alpha1.Sour
 		}
 		return sb, nil
 	}
-	return nil, nil // nothing manages it any more; a binding a resolver left behind is not used
+	if sb != nil { // a binding a resolver left behind: nothing manages the workload any more
+		return sb, ErrNotManaged
+	}
+	return nil, nil
 }
 
 // plan works out what to propose for one workload. It returns nil when there is nothing to do.
@@ -415,10 +432,6 @@ func (r *PolicyReconciler) plan(ctx context.Context, pol *v1alpha1.ResizePolicy,
 		p.prop = &prop
 	case !apierrors.IsNotFound(err):
 		return nil, err
-	}
-	if p.prop != nil && prop.Status.PullRequestURL != "" &&
-		!strings.Contains(strings.ToLower(prop.Status.PullRequestURL), strings.ToLower("/"+gh.owner+"/"+gh.repo+"/pull/")) {
-		prop.Status = v1alpha1.ResizeProposalStatus{} // the binding moved to another repository: that pull request is not ours to follow
 	}
 	if p.prop != nil && prop.Status.Phase == v1alpha1.PhasePROpen {
 		pr, err := gh.state(ctx, prop.Status.PullRequestURL)
@@ -601,6 +614,7 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 
 // record stores the plan as the workload's ResizeProposal. No url means a dry run.
 func (r *PolicyReconciler) record(ctx context.Context, p *plan, url string) error {
+	ctx = context.WithoutCancel(ctx) // what was pushed must be recorded even when the run's deadline has passed
 	prop := p.prop
 	if prop == nil {
 		prop = &v1alpha1.ResizeProposal{ObjectMeta: metav1.ObjectMeta{Namespace: p.sb.Namespace, Name: p.sb.Name}}

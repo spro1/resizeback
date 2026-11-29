@@ -49,7 +49,7 @@ API group `resizeback.io/v1alpha1`, all namespaced. Users normally write only th
 
 A `SourceBinding` is per workload because both failure ("the key must be given") and manual override happen per workload. Grouping into pull requests is done with the `resizeback.io/application` label that resolvers put on bindings, not by sharing bindings.
 
-A binding without the `resizeback.io/discovered-by` label, or with the value `manual`, belongs to the user and is never overwritten. A discovered one is updated when the CD side changes, keeping any values keys the user added.
+A binding without the `resizeback.io/discovered-by` label, or with the value `manual`, belongs to the user: it is never overwritten, and it wins over a discovered one for the same workload. A discovered one is updated when the CD side changes, keeping any values keys the user added.
 
 Git credentials are not in the binding. They are Secrets in the operator's namespace, labeled `resizeback.io/git-credentials`, each with a URL prefix; the longest prefix that matches the repository on a path boundary wins. This avoids copying tokens into every namespace and works for bindings nobody wrote by hand.
 
@@ -65,7 +65,7 @@ The controller reconciles `ResizePolicy` objects. A policy runs when it is creat
    - Clone the repository once per run and read the container's current resources **from Git**, by rendering. The cluster's values are not the baseline: the cluster may lag or drift.
    - `core.Decide` turns current values, recommendation and policy into field changes. Resources that an HPA scales on by utilization are passed as `skip`.
 5. **Group** plans by repository, revision and branch name, then **publish** each group (`publish`): start the branch from the base, apply each workload's changes with `core.Source.Apply` as one commit, force-push, open the pull request or update the existing one, add labels. A workload whose edit cannot be verified is left out; the others in the group still go.
-6. **Record** a `ResizeProposal` per workload and a `Ready` condition on each binding (`Resolved`, or `KeyRequired`, `Unsupported`, `Error` with the reason).
+6. **Record** a `ResizeProposal` per workload and a `Ready` condition on each binding (`Resolved`, or `KeyRequired`, `Unsupported`, `NotManaged`, `Error` with the reason). A resolver's refusal is shown on the binding when one exists; for a workload that never got a binding it is counted in the policy's summary and logged.
 
 With `spec.pullRequest.dryRun`, steps 1 to 5 run up to and including the verified edit in the local clone; nothing is pushed and proposals are recorded with phase `DryRun`.
 
@@ -81,14 +81,14 @@ resizeback/[<cluster>/]<namespace>/<policy>/<group>[@<revision>]
 
 When a run produces the same content as the open pull request, nothing is pushed. When the branch is rebuilt without a workload that used to be in it (its edit failed this time, or it needs no change any more), that workload's proposal stops saying it is open there.
 
-A run has a deadline of 30 minutes and HTTP calls one of a minute, so a stalled Git host cannot block later runs. When the inputs cannot even be listed, the run is retried with backoff instead of counting as done.
+The Git and GitHub work of a run has a deadline of 30 minutes and HTTP calls one of a minute, so a stalled Git host cannot block later runs. When the inputs cannot even be listed, the run is retried with backoff instead of counting as done.
 
 ## Deciding (`core.Decide`)
 
 For CPU and memory separately:
 
 - Start from the recommended request, raised to the policy's lower bound.
-- A container with a limit and no request is treated as requesting its limit, which is what Kubernetes does.
+- A container with a limit and no request is treated as requesting its limit, which is what Kubernetes does. The request is then written; the limit stays.
 - Never go below the current request minus the decrease cap (CPU 50% and memory 25% by default; too little memory kills a pod, too little CPU slows it). A large reduction therefore takes several merged pull requests.
 - Round up to whole millicores or mebibytes.
 - Drop the change when it is smaller than `minChangePercent`.
@@ -147,6 +147,8 @@ stateDiagram-v2
     Closed --> PROpen: after snoozeOnCloseDays
 ```
 
+The state of a pull request is always asked from the repository its URL names, also after a binding has moved.
+
 Closing a pull request is how a person says no. The operator does not merge, and has no option to.
 
 ## Extension points
@@ -161,7 +163,7 @@ type SourceResolver interface {
 }
 ```
 
-Its result is stored as a `SourceBinding`; everything after that is unaware of which tool produced it. Resolvers are enabled with `--resolvers`. The Argo CD resolver finds the Application from the tracking annotation on the workload, or from the `app.kubernetes.io/instance` label when the Application lists the workload among its resources (Helm puts the same label on its releases, so the label alone proves nothing). It reads repository, path, release name and values files from `spec.source`, and refuses Applications whose effective values are not all in files.
+Its result is stored as a `SourceBinding`; everything after that is unaware of which tool produced it. Resolvers are enabled with `--resolvers`. The Argo CD resolver finds the Application from the tracking annotation on the workload, when that annotation names this workload, or from the `app.kubernetes.io/instance` label when the Application lists the workload among its resources (Helm puts the same label on its releases, so the label alone proves nothing). It reads repository, path, release name and values files from `spec.source`, and refuses Applications whose effective values are not all in files.
 
 **A new source format** is added inside `core`, next to Helm and Kustomize in `Source.format`, `Source.render` and `Source.Apply`.
 
@@ -174,7 +176,7 @@ Its result is stored as a `SourceBinding`; everything after that is unaware of w
 - **Cluster access is read-mostly.** The operator reads workloads, VPAs, HPAs and Argo CD Applications cluster-wide and Secrets in its own namespace only. It writes its own custom resources, events and its leader-election lease (`config/rbac/role.yaml`).
 - **The Git credential is the sensitive part.** It can write contents and pull requests. A GitHub App installed only on deployment repositories is preferred; the operator then mints a one-hour installation token per run.
 - **A namespace user can write a `SourceBinding`**, and so point the operator at any repository its credentials reach. What that buys them is limited to a pull request changing resource values, which still needs a reviewer.
-- **Repository content is untrusted input.** Only `https://` URLs are accepted, which rules out local paths and transports such as `ext::`. Files are opened through `os.Root`, so paths and symlinks cannot leave the checkout. Helm loads charts with plain file access, so a chart containing a symbolic link that leaves the repository is refused before it is loaded; otherwise a template could read any file the operator can and show it in a proposal.
+- **Repository content is untrusted input.** Only `https://` URLs are accepted, which rules out local paths and transports such as `ext::`. Files the operator opens itself go through `os.Root`, so paths and symlinks cannot leave the checkout. Helm and Kustomize read with plain file access and follow links, so before either runs, a repository that contains a symbolic link to somewhere outside it is refused, and so is a chart with a `file://` dependency outside the repository. Otherwise a template could read any file the operator can and show it in a proposal.
 - **Rendering fetches what the repository names**: chart dependencies and Kustomize remote bases. Whoever can write to a bound repository can make the operator contact hosts of their choice. An allow-list is on the roadmap.
 
 ## What it deliberately does not do
