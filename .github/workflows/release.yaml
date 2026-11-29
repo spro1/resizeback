@@ -46,6 +46,16 @@ jobs:
           cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
+      # The same commands a user runs (docs/usage.md). A release whose signatures do not verify stops here.
+      - name: Verify the signatures
+        run: |
+          cosign verify "ghcr.io/${{ github.repository }}@${DIGEST}" \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          cosign verify-blob dist/checksums.txt --bundle dist/checksums.txt.sigstore.json \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yaml@${{ github.ref }}
       # A tag such as v0.2.0-rc.1 is published as a prerelease and does not become "latest".
       - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
         env:
