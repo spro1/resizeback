@@ -13,7 +13,7 @@ resizeback closes that loop the GitOps way. It finds the file a container's `res
 - **Refuses when unsure**: if it cannot prove an edit is right, it opens no pull request and says why.
 - **Stays out of the cluster**: it reads workloads and recommendations. It writes only its own resources.
 
-Status: alpha (`v1alpha1`), before the first tagged release. Start with dry-run mode.
+Status: alpha (`v1alpha1`). Start with dry-run mode.
 
 ## What a pull request looks like
 

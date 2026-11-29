@@ -10,17 +10,14 @@ How to install the operator, give it access to a repository, write a policy and 
 
 ## Install
 
-There is no released image yet. Build it and make it available to your cluster:
-
-```sh
-docker build -t <your-registry>/resizeback:dev . && docker push <your-registry>/resizeback:dev
-```
-
-Set that image in `config/manager.yaml`, then:
+From a checkout of the release tag:
 
 ```sh
 kubectl apply -f config/crd -f config/manager.yaml -f config/rbac
+kubectl -n resizeback-system set image deployment/resizeback operator=ghcr.io/spro1/resizeback:v0.1.0
 ```
+
+Images are built for amd64 and arm64. To run your own build instead, `docker build -t <your-registry>/resizeback:<tag> .` and set that image the same way.
 
 This creates the `resizeback-system` namespace, three CRDs, and a Deployment that can read workloads and autoscalers cluster-wide. It cannot change them.
 
@@ -172,7 +169,7 @@ A workload with no proposal and no failing binding was skipped on purpose: it ha
 
 ## Without the operator: the CLI
 
-The same logic runs on a checkout, for CI or a quick look. Build it with `go build ./cmd/resizeback`.
+The same logic runs on a checkout, for CI or a quick look. Binaries for Linux and macOS are attached to each [release](https://github.com/spro1/resizeback/releases); or build it with `go build ./cmd/resizeback`.
 
 ```sh
 # Which Helm values key sets each container's resources?
