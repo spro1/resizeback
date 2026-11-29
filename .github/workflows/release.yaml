@@ -38,7 +38,7 @@ jobs:
           tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
           sbom: true
           provenance: mode=max
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
       # Signed by digest, so the signature is for these exact bytes and not for a movable tag.
       - name: Sign the image and the checksums
         run: |
