@@ -9,9 +9,10 @@ You need Go (the version in `go.mod`) and git. No cluster is needed.
 ```sh
 make test       # go vet and all tests
 make generate   # after editing api/: deepcopy, CRDs, RBAC
+make e2e        # the operator on a kind cluster, about five minutes; needs kind, helm and docker
 ```
 
-CI runs both and fails when generated files are out of date.
+CI runs all three and fails when generated files are out of date.
 
 ## What a pull request needs
 

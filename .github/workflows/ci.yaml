@@ -17,6 +17,12 @@ jobs:
       - name: Generated files are up to date
         run: make generate && git add -A && git diff --cached --exit-code
       - run: docker build -t resizeback:ci .
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # kind, kubectl, helm and docker are on the runner image.
+      - run: make e2e
   vulnerabilities:
     runs-on: ubuntu-latest
     steps:

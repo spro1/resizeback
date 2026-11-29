@@ -5,6 +5,7 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write # keyless signing: the workflow's identity is the signer
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -29,11 +30,23 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       # The image goes first, so a release never names an image that is not there.
       - uses: docker/build-push-action@v7
+        id: image
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+          sbom: true
+          provenance: mode=max
+      - uses: sigstore/cosign-installer@v4
+      # Signed by digest, so the signature is for these exact bytes and not for a movable tag.
+      - name: Sign the image and the checksums
+        run: |
+          cosign sign --yes "ghcr.io/${{ github.repository }}@${DIGEST}"
+          cosign sign-blob --yes --bundle dist/checksums.txt.sigstore.json dist/checksums.txt
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+      # A tag such as v0.2.0-rc.1 is published as a prerelease and does not become "latest".
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
