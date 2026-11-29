@@ -14,7 +14,7 @@ From a checkout of the release tag:
 
 ```sh
 kubectl apply -f config/crd -f config/manager.yaml -f config/rbac
-kubectl -n resizeback-system set image deployment/resizeback operator=ghcr.io/spro1/resizeback:v0.1.0
+kubectl -n resizeback-system set image deployment/resizeback operator=ghcr.io/spro1/resizeback:v0.1.1
 ```
 
 Images are built for amd64 and arm64. To run your own build instead, `docker build -t <your-registry>/resizeback:<tag> .` and set that image the same way.

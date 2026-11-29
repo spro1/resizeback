@@ -136,7 +136,7 @@ footer { border-top: 1px solid var(--line); padding-top: 2rem; padding-bottom: 3
     <p class="lede">resizeback is a Kubernetes operator that turns Vertical Pod Autoscaler recommendations into pull requests against the files that define your workloads. Nothing changes in the cluster until you merge.</p>
     <div class="actions">
       <a class="button" href="https://github.com/spro1/resizeback#try-it-in-five-minutes">Try it on kind in five minutes</a>
-      <a href="https://github.com/spro1/resizeback/releases/tag/v0.1.0">v0.1.0 release notes</a>
+      <a href="https://github.com/spro1/resizeback/releases/tag/v0.1.1">v0.1.1 release notes</a>
     </div>
   </div>
 
@@ -239,10 +239,10 @@ footer { border-top: 1px solid var(--line); padding-top: 2rem; padding-bottom: 3
   <div class="wrap"><div class="narrow">
     <h2>Start in dry-run mode</h2>
     <p>With <code>dryRun: true</code> on the policy, nothing is pushed. The operator records what it would propose, and you read it with <code>kubectl get resizeproposal</code>. Remove the flag when the proposals look right.</p>
-<pre class="cmd"><span class="cm"># From a checkout of the v0.1.0 tag</span>
+<pre class="cmd"><span class="cm"># From a checkout of the v0.1.1 tag</span>
 kubectl apply -f config/crd -f config/manager.yaml -f config/rbac
 kubectl -n resizeback-system set image deployment/resizeback \
-  operator=ghcr.io/spro1/resizeback:v0.1.0</pre>
+  operator=ghcr.io/spro1/resizeback:v0.1.1</pre>
     <p>It is alpha. Today it supports Argo CD and GitHub, and proposes for Deployments, StatefulSets and DaemonSets. A Flux resolver and GitLab support are open for contribution.</p>
     <ul class="links">
       <li><a href="https://github.com/spro1/resizeback/blob/main/docs/usage.md">Usage guide</a><span>Install, credentials, policies, reading results</span></li>
