@@ -21,6 +21,25 @@ Images are built for amd64 and arm64. To run your own build instead, `docker bui
 
 This creates the `resizeback-system` namespace, three CRDs, and a Deployment that can read workloads and autoscalers cluster-wide. It cannot change them.
 
+### Verifying a release
+
+Releases after v0.1.1 are signed with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), keyless, by the release workflow of this repository. The image also carries an SBOM and build provenance.
+
+```sh
+TAG=<a release tag after v0.1.1>
+cosign verify ghcr.io/spro1/resizeback:$TAG \
+  --certificate-identity "https://github.com/spro1/resizeback/.github/workflows/release.yaml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# The CLI binaries: verify the checksum file, then the binary against it.
+cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/spro1/resizeback/.github/workflows/release.yaml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing checksums.txt
+```
+
+The release workflow runs these two `cosign` commands itself and stops if they fail.
+
 Operator flags, set in `config/manager.yaml`:
 
 | Flag | Default | Meaning |

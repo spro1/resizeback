@@ -6,6 +6,10 @@ Please do not open a public issue. Use GitHub's private reporting: the **Securit
 
 You can expect a first answer within 14 days. Once a fix is released, the report is published as a security advisory, with credit unless you prefer otherwise.
 
+## Verifying releases
+
+Release images and checksums are signed by the release workflow, and the image carries an SBOM and build provenance. See [docs/usage.md](docs/usage.md#verifying-a-release).
+
 ## Supported versions
 
 Before v1.0, only the latest release gets security fixes.
