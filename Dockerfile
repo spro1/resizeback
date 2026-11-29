@@ -7,7 +7,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/ ./cmd/...
 
-FROM alpine:3.22
+FROM alpine:3.24
 # The operator clones and pushes with the git CLI.
 RUN apk add --no-cache git ca-certificates
 COPY --from=build /out/operator /out/resizeback /usr/local/bin/
