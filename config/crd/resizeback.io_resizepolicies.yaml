@@ -1,0 +1,212 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: resizepolicies.resizeback.io
+spec:
+  group: resizeback.io
+  names:
+    kind: ResizePolicy
+    listKind: ResizePolicyList
+    plural: resizepolicies
+    singular: resizepolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.schedule
+      name: Schedule
+      type: string
+    - jsonPath: .status.lastRunTime
+      name: LastRun
+      type: date
+    - jsonPath: .status.message
+      name: Message
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              bounds:
+                properties:
+                  cpu:
+                    properties:
+                      min:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  memory:
+                    properties:
+                      min:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                type: object
+              limits:
+                properties:
+                  strategy:
+                    description: |-
+                      requestsOnly (default): a limit moves only when it was equal to the request or the
+                      new request would exceed it. keepRatio: limits always scale with requests.
+                    enum:
+                    - requestsOnly
+                    - keepRatio
+                    type: string
+                type: object
+              pullRequest:
+                properties:
+                  dryRun:
+                    description: |-
+                      Do everything except push and open the pull request; the result is recorded in
+                      ResizeProposals with phase DryRun.
+                    type: boolean
+                  groupBy:
+                    description: |-
+                      How workloads share a pull request. application (default) groups by the CD application
+                      that owns them and falls back to one pull request per workload.
+                    enum:
+                    - application
+                    - namespace
+                    - workload
+                    type: string
+                  labels:
+                    description: Labels to put on the pull request. They must exist
+                      in the repository.
+                    items:
+                      type: string
+                    type: array
+                  snoozeOnCloseDays:
+                    description: After a person closes a pull request, do not propose
+                      again for this many days. Default 30.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+              schedule:
+                description: Five-field cron expression. The policy also runs once
+                  right after it is created.
+                type: string
+              selector:
+                description: Empty selects every Deployment, StatefulSet and DaemonSet
+                  in the namespace.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              thresholds:
+                properties:
+                  maxDecreasePercent:
+                    description: Cap on a single CPU decrease. Default 50.
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                  maxMemoryDecreasePercent:
+                    description: Cap on a single memory decrease. Default 25, or maxDecreasePercent
+                      if that is smaller.
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                  minChangePercent:
+                    description: Changes smaller than this are ignored. Default 15.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  minObservationDays:
+                    description: Workloads whose VPA is younger than this many days
+                      are skipped. Default 7.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+            required:
+            - schedule
+            type: object
+          status:
+            properties:
+              lastRunTime:
+                format: date-time
+                type: string
+              message:
+                description: Summary of the last run.
+                type: string
+              observedGeneration:
+                description: The spec generation the last run used. A changed spec
+                  runs right away.
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

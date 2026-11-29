@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+spec:
+  replicas: {{ .Values.api.replicas }}
+  selector:
+    matchLabels: {app: {{ .Release.Name }}-api}
+  template:
+    metadata:
+      labels: {app: {{ .Release.Name }}-api}
+    spec:
+      containers:
+        - name: api
+          image: {{ .Values.api.image }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-worker
+spec:
+  selector:
+    matchLabels: {app: {{ .Release.Name }}-worker}
+  template:
+    metadata:
+      labels: {app: {{ .Release.Name }}-worker}
+    spec:
+      containers:
+        - name: worker
+          image: {{ .Values.worker.image }}
+          # Stands in for a busy worker: burns CPU in short bursts.
+          command: [sh, -c, "while :; do i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done; sleep 0.2; done"]
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}

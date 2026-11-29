@@ -1,0 +1,423 @@
+package controller
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spro1/resizeback/api/v1alpha1"
+	"github.com/spro1/resizeback/core"
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+const webManifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: web # main
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+`
+
+// fakeGitHub implements the pull request endpoints the operator uses.
+type fakeGitHub struct {
+	*httptest.Server
+	prs                      map[int]*pullRequest
+	heads                    map[int]string
+	created, patched, labels int
+}
+
+func newFakeGitHub(t *testing.T) *fakeGitHub {
+	g := &fakeGitHub{prs: map[int]*pullRequest{}, heads: map[int]string{}}
+	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer t0ken" {
+			t.Errorf("call without the token: %s %s", r.Method, r.URL)
+		}
+		var in struct{ Head string }
+		json.NewDecoder(r.Body).Decode(&in)
+		var n int
+		var tail string
+		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/repos/acme/deploy/"), "issues/%d/%s", &n, &tail)
+		if tail == "labels" && r.Method == "POST" {
+			g.labels++
+			w.Write([]byte("[]"))
+			return
+		}
+		switch _, err := fmt.Sscanf(r.URL.Path, "/repos/acme/deploy/pulls/%d", &n); {
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/deploy/pulls":
+			g.created++
+			n = len(g.prs) + 1
+			g.prs[n] = &pullRequest{Number: n, State: "open", HTMLURL: fmt.Sprintf("%s/acme/deploy/pull/%d", g.URL, n)}
+			g.heads[n] = in.Head
+			json.NewEncoder(w).Encode(g.prs[n])
+		case r.Method == "GET" && r.URL.Path == "/repos/acme/deploy/pulls":
+			open := []*pullRequest{}
+			for n, pr := range g.prs {
+				if pr.State == "open" && "acme:"+g.heads[n] == r.URL.Query().Get("head") {
+					open = append(open, pr)
+				}
+			}
+			json.NewEncoder(w).Encode(open)
+		case err == nil && g.prs[n] != nil:
+			if r.Method == "PATCH" {
+				g.patched++
+			}
+			json.NewEncoder(w).Encode(g.prs[n])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(g.Close)
+	return g
+}
+
+func (g *fakeGitHub) openPR(head string) *pullRequest {
+	for n, pr := range g.prs {
+		if g.heads[n] == head && pr.State == "open" {
+			return pr
+		}
+	}
+	return nil
+}
+
+// Only the cluster and GitHub are fake. Cloning, editing, render verification and pushing are real.
+func TestReconcile(t *testing.T) {
+	ctx := context.Background()
+
+	// The remote: one Helm chart and one plain manifest.
+	remote := filepath.Join(t.TempDir(), "acme", "deploy.git")
+	git(t, "", "init", "--bare", "-b", "main", remote)
+	seed := t.TempDir()
+	git(t, "", "clone", remote, seed)
+	if err := os.CopyFS(filepath.Join(seed, "charts/shop"), os.DirFS("../../core/testdata/chart")); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(seed, "charts/shop/values-prod.yaml"), []byte("# production\napi:\n  resources:\n    requests:\n      cpu: 500m # generous\n"), 0o644)
+	os.MkdirAll(filepath.Join(seed, "plain"), 0o755)
+	os.WriteFile(filepath.Join(seed, "plain/web.yaml"), []byte(webManifest), 0o644)
+	git(t, seed, "add", ".")
+	git(t, seed, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "seed")
+	git(t, seed, "push", "origin", "HEAD:main")
+
+	gh := newFakeGitHub(t)
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC) // a Thursday
+	old := metav1.NewTime(now.Add(-30 * 24 * time.Hour))
+	vpa := func(kind, target, container, cpu, mem string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "autoscaling.k8s.io/v1", "kind": "VerticalPodAutoscaler",
+			"metadata": map[string]any{"name": target, "namespace": "shop", "creationTimestamp": old.Format(time.RFC3339)},
+			"spec":     map[string]any{"targetRef": map[string]any{"kind": kind, "name": target}},
+			"status": map[string]any{"recommendation": map[string]any{"containerRecommendations": []any{
+				map[string]any{"containerName": container, "target": map[string]any{"cpu": cpu, "memory": mem}},
+			}}},
+		}}
+	}
+	app := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+		"metadata": map[string]any{"name": "shop", "namespace": "argocd"},
+		"spec": map[string]any{"source": map[string]any{
+			"repoURL": remote, "targetRevision": "main", "path": "charts/shop",
+			"helm": map[string]any{"valueFiles": []any{"values-prod.yaml"}},
+		}},
+	}}
+	tracked := func(name string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Namespace: "shop",
+			Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Kind:shop/" + name}}
+	}
+	util := int32(70)
+	scheme := runtime.NewScheme()
+	clientgoscheme.AddToScheme(scheme)
+	v1alpha1.AddToScheme(scheme)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.ResizePolicy{}, &v1alpha1.SourceBinding{}, &v1alpha1.ResizeProposal{}).
+		WithObjects(
+			&v1alpha1.ResizePolicy{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "shop"}, Spec: v1alpha1.ResizePolicySpec{
+				Schedule: "0 9 * * 1", PullRequest: v1alpha1.PullRequestSpec{Labels: []string{"right-sizing"}}}},
+			// Three workloads of one Argo CD application, all from the same Helm chart.
+			&appsv1.Deployment{ObjectMeta: tracked("api")}, vpa("Deployment", "api", "api", "100m", "300Mi"),
+			&appsv1.DaemonSet{ObjectMeta: tracked("agent")}, vpa("DaemonSet", "agent", "agent", "100m", "100Mi"),
+			// worker-a shares its values key with worker-b, so it must be refused without spoiling the others.
+			&appsv1.StatefulSet{ObjectMeta: tracked("worker-a")}, vpa("StatefulSet", "worker-a", "worker", "100m", "100Mi"),
+			app,
+			// A plain manifest bound by hand. An HPA scales it on CPU.
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"}},
+			vpa("Deployment", "web", "web", "100m", "700Mi"),
+			&v1alpha1.SourceBinding{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"}, Spec: v1alpha1.SourceBindingSpec{
+				TargetRef: v1alpha1.TargetRef{Kind: "Deployment", Name: "web"}, Git: v1alpha1.GitSource{RepoURL: remote}, Path: "plain"}},
+			&autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"}, Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+				ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "web"},
+				Metrics: []autoscalingv2.MetricSpec{{Type: autoscalingv2.ResourceMetricSourceType, Resource: &autoscalingv2.ResourceMetricSource{
+					Name: "cpu", Target: autoscalingv2.MetricTarget{Type: autoscalingv2.UtilizationMetricType, AverageUtilization: &util}}}}}},
+			// No VPA: skipped.
+			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "shop"}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "git", Namespace: "resizeback-system", Labels: map[string]string{GitCredentialsLabel: "true"}},
+				Data: map[string][]byte{"url": []byte(filepath.Dir(remote)), "token": []byte("t0ken\n")}},
+		).Build()
+	r := &PolicyReconciler{Client: c, Reader: c, Namespace: "resizeback-system", GitHubAPI: gh.URL, AllowAnyRepoURL: true,
+		Resolvers: []SourceResolver{ArgoCD{Reader: c, Namespace: "argocd"}}, Now: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Namespace: "shop", Name: "default"}}
+	reconcile := func() string {
+		t.Helper()
+		res, err := r.Reconcile(ctx, req)
+		if err != nil || res.RequeueAfter <= 0 {
+			t.Fatalf("reconcile: %+v %v", res, err)
+		}
+		var pol v1alpha1.ResizePolicy
+		if err := c.Get(ctx, req.NamespacedName, &pol); err != nil {
+			t.Fatal(err)
+		}
+		return pol.Status.Message
+	}
+	proposal := func(name string) v1alpha1.ResizeProposal {
+		var p v1alpha1.ResizeProposal
+		c.Get(ctx, client.ObjectKey{Namespace: "shop", Name: name}, &p)
+		return p
+	}
+
+	// 0. Dry run: proposals are recorded, nothing is pushed and no pull request is opened.
+	setDryRun := func(v bool) {
+		t.Helper()
+		var pol v1alpha1.ResizePolicy
+		if err := c.Get(ctx, req.NamespacedName, &pol); err != nil {
+			t.Fatal(err)
+		}
+		pol.Spec.PullRequest.DryRun = v
+		pol.Generation++ // the fake client does not; a spec change must run without waiting for the schedule
+		if err := c.Update(ctx, &pol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDryRun(true)
+	if msg := reconcile(); msg != "5 workloads checked, 2 pull requests would be opened or updated (dry run), 1 failed" {
+		t.Fatalf("dry run message: %s", msg)
+	}
+	if p := proposal("deployment-api"); p.Status.Phase != v1alpha1.PhaseDryRun || p.Status.PullRequestURL != "" || len(p.Spec.Changes) != 2 {
+		t.Errorf("dry run proposal: %+v", p)
+	}
+	if refs := git(t, remote, "for-each-ref", "refs/heads/resizeback"); refs != "" || gh.created != 0 {
+		t.Errorf("dry run pushed or opened something: %q created=%d", refs, gh.created)
+	}
+	setDryRun(false)
+
+	// 1. First run: one pull request for the application, one for the hand-bound workload.
+	if msg := reconcile(); msg != "5 workloads checked, 2 pull requests opened or updated, 1 failed" {
+		t.Fatalf("message: %s", msg)
+	}
+	// Helm: the comment survives; cpu is capped at -50%, memory (1Gi from the layer below) at -25%
+	// and added as a new key; the agent's key, absent from every values file, is appended.
+	want := "# production\napi:\n  resources:\n    requests:\n      cpu: 250m # generous\n      memory: 768Mi\nagent:\n  resources:\n    requests:\n      cpu: 100m\n      memory: 100Mi\n"
+	if got := git(t, remote, "show", "resizeback/shop/app-shop:charts/shop/values-prod.yaml"); got+"\n" != want {
+		t.Errorf("values-prod.yaml:\n%s", got)
+	}
+	if n := git(t, remote, "rev-list", "--count", "main..resizeback/shop/app-shop"); n != "2" {
+		t.Errorf("want one commit per workload, got %s", n)
+	}
+	// Manifest: cpu is left alone because the HPA scales on it; only memory moves.
+	if got := git(t, remote, "show", "resizeback/shop/web:plain/web.yaml"); got+"\n" != strings.Replace(webManifest, "memory: 1Gi", "memory: 768Mi", 1) {
+		t.Errorf("web.yaml:\n%s", got)
+	}
+	if got := git(t, remote, "show", "main:plain/web.yaml"); got+"\n" != webManifest {
+		t.Error("main was modified")
+	}
+	var sb v1alpha1.SourceBinding
+	c.Get(ctx, client.ObjectKey{Namespace: "shop", Name: "deployment-api"}, &sb)
+	if sb.Labels[v1alpha1.DiscoveredByLabel] != "argocd" || sb.Labels[v1alpha1.ApplicationLabel] != "shop" ||
+		sb.Spec.Helm.ReleaseName != "shop" || len(sb.Status.Conditions) != 1 || sb.Status.Conditions[0].Reason != "Resolved" {
+		t.Errorf("SourceBinding: %+v", sb)
+	}
+	c.Get(ctx, client.ObjectKey{Namespace: "shop", Name: "statefulset-worker-a"}, &sb)
+	if len(sb.Status.Conditions) != 1 || sb.Status.Conditions[0].Reason != "KeyRequired" {
+		t.Errorf("shared key: %+v", sb.Status.Conditions)
+	}
+	wantChanges := []v1alpha1.ProposedChange{
+		{Container: "api", Field: "requests.cpu", From: "500m", To: "250m"},
+		{Container: "api", Field: "requests.memory", From: "1Gi", To: "768Mi"},
+	}
+	api, agent := proposal("deployment-api"), proposal("daemonset-agent")
+	if api.Status.Phase != v1alpha1.PhasePROpen || api.Status.PullRequestURL == "" || !reflect.DeepEqual(api.Spec.Changes, wantChanges) {
+		t.Errorf("ResizeProposal: %+v", api)
+	}
+	if agent.Status.PullRequestURL != api.Status.PullRequestURL {
+		t.Error("workloads of one application should share a pull request")
+	}
+	if gh.created != 2 || gh.labels != 2 {
+		t.Errorf("created=%d labels=%d", gh.created, gh.labels)
+	}
+
+	// 2. Nothing runs before the schedule says so.
+	reconcile()
+	if gh.created != 2 {
+		t.Errorf("ran before the schedule: %d", gh.created)
+	}
+
+	// 3. Next week: same proposal as the open pull request, so no push and no update,
+	// even though one member of the group keeps failing.
+	sha := git(t, remote, "rev-parse", "resizeback/shop/app-shop")
+	now = now.Add(7 * 24 * time.Hour)
+	if msg := reconcile(); msg != "5 workloads checked, 0 pull requests opened or updated, 1 failed" {
+		t.Errorf("message: %s", msg)
+	}
+	if gh.created != 2 || gh.patched != 0 || git(t, remote, "rev-parse", "resizeback/shop/app-shop") != sha {
+		t.Errorf("same proposal was pushed again: created=%d patched=%d", gh.created, gh.patched)
+	}
+
+	// 4. A person closes the application's pull request: its workloads are snoozed.
+	closed := now
+	pr := gh.openPR("resizeback/shop/app-shop")
+	pr.State, pr.ClosedAt = "closed", &closed
+	now = now.Add(7 * 24 * time.Hour)
+	reconcile()
+	if api, agent := proposal("deployment-api"), proposal("daemonset-agent"); api.Status.Phase != v1alpha1.PhaseClosed || agent.Status.Phase != v1alpha1.PhaseClosed || gh.created != 2 {
+		t.Errorf("closed pull request: %s %s created=%d", api.Status.Phase, agent.Status.Phase, gh.created)
+	}
+	// 5. After the snooze it is proposed again.
+	now = now.Add(31 * 24 * time.Hour)
+	reconcile()
+	if api := proposal("deployment-api"); api.Status.Phase != v1alpha1.PhasePROpen || gh.created != 3 {
+		t.Errorf("after snooze: phase=%s created=%d", api.Status.Phase, gh.created)
+	}
+}
+
+func TestBranch(t *testing.T) {
+	sb := func(name, app string) *v1alpha1.SourceBinding {
+		s := &v1alpha1.SourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name}}
+		if app != "" {
+			s.Labels = map[string]string{v1alpha1.ApplicationLabel: app}
+		}
+		return s
+	}
+	pol := func(groupBy string) *v1alpha1.ResizePolicy {
+		return &v1alpha1.ResizePolicy{Spec: v1alpha1.ResizePolicySpec{PullRequest: v1alpha1.PullRequestSpec{GroupBy: groupBy}}}
+	}
+	for _, tc := range []struct{ cluster, groupBy, name, app, want string }{
+		{"", "", "deployment-api", "shop", "resizeback/shop/app-shop"},
+		{"", "", "web", "", "resizeback/shop/web"}, // no application: falls back to the workload
+		{"", "workload", "deployment-api", "shop", "resizeback/shop/deployment-api"},
+		{"", "namespace", "deployment-api", "shop", "resizeback/shop/_all"},
+		{"prod-kr", "", "deployment-api", "shop", "resizeback/prod-kr/shop/app-shop"},
+	} {
+		if got := branch(tc.cluster, pol(tc.groupBy), sb(tc.name, tc.app)); got != tc.want {
+			t.Errorf("%+v: got %s", tc, got)
+		}
+	}
+}
+
+func TestArgoCDUnsupported(t *testing.T) {
+	for name, source := range map[string]map[string]any{
+		"multiple sources": {"sources": []any{map[string]any{"repoURL": "https://x"}}},
+		"helm repository":  {"source": map[string]any{"repoURL": "https://charts.example.com", "chart": "shop"}},
+		"inline values":    {"source": map[string]any{"repoURL": "https://x", "path": ".", "helm": map[string]any{"valuesObject": map[string]any{"a": int64(1)}}}},
+	} {
+		app := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+			"metadata": map[string]any{"name": "shop", "namespace": "argocd"}, "spec": source,
+		}}
+		c := fake.NewClientBuilder().WithObjects(app).Build()
+		_, err := ArgoCD{Reader: c, Namespace: "argocd"}.Resolve(context.Background(), metav1.ObjectMeta{Labels: map[string]string{"app.kubernetes.io/instance": "shop"}})
+		if err == nil || !strings.Contains(err.Error(), core.ErrUnsupported.Error()) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	c := fake.NewClientBuilder().Build()
+	if _, err := (ArgoCD{Reader: c, Namespace: "argocd"}).Resolve(context.Background(), metav1.ObjectMeta{Labels: map[string]string{"app.kubernetes.io/instance": "helm-only"}}); err != ErrNotManaged {
+		t.Errorf("no such application should be ErrNotManaged: %v", err)
+	}
+}
+
+func TestToken(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	minted := 0
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// GitHub accepts the request only if the JWT is signed by the App's key.
+		parts := strings.Split(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), ".")
+		if r.URL.Path != "/app/installations/42/access_tokens" || len(parts) != 3 {
+			t.Errorf("unexpected call: %s %s", r.Method, r.URL)
+			return
+		}
+		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+		sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+		if err := rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], sig); err != nil {
+			t.Errorf("bad JWT signature: %v", err)
+		}
+		claims, _ := base64.RawURLEncoding.DecodeString(parts[1])
+		if !strings.Contains(string(claims), `"iss":"7"`) {
+			t.Errorf("claims: %s", claims)
+		}
+		minted++
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"token":"installation-token"}`))
+	}))
+	defer gh.Close()
+
+	secret := func(name, url string, data map[string][]byte) *corev1.Secret {
+		data["url"] = []byte(url)
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ops", Labels: map[string]string{GitCredentialsLabel: "true"}}, Data: data}
+	}
+	c := fake.NewClientBuilder().WithObjects(
+		secret("pat", "https://git.corp/acme", map[string][]byte{"token": []byte("secret")}),
+		secret("app", "https://git.corp/apps", map[string][]byte{"githubAppID": []byte("7"), "githubAppInstallationID": []byte("42"), "githubAppPrivateKey": keyPEM}),
+	).Build()
+	r := &PolicyReconciler{Reader: c, Namespace: "ops"}
+	st := &runState{tokens: map[string]string{}}
+	for url, want := range map[string]string{
+		"https://git.corp/acme/deploy":   "secret",
+		"https://git.corp/acme-evil/x":   "", // the prefix must end on a path boundary
+		"https://git.corp.evil.com/acme": "",
+		"https://git.corp/apps/one":      "installation-token",
+		"https://git.corp/apps/two":      "installation-token",
+	} {
+		if got, err := r.token(context.Background(), url, gh.URL, st, time.Now()); got != want || err != nil {
+			t.Errorf("%s: got %q %v", url, got, err)
+		}
+	}
+	if minted != 1 {
+		t.Errorf("installation token should be minted once per run, got %d", minted)
+	}
+}

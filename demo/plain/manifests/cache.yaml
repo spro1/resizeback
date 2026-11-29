@@ -1,0 +1,29 @@
+# The cache and its Service live in one file.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cache
+spec:
+  clusterIP: None
+  selector: {app: cache}
+  ports:
+    - port: 6379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cache
+spec:
+  serviceName: cache
+  selector:
+    matchLabels: {app: cache}
+  template:
+    metadata:
+      labels: {app: cache}
+    spec:
+      containers:
+        - name: redis
+          image: redis:8-alpine
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}   # flow style on purpose
+            limits: {memory: 512Mi}

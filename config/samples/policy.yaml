@@ -1,0 +1,22 @@
+apiVersion: resizeback.io/v1alpha1
+kind: ResizePolicy
+metadata:
+  name: default
+  namespace: shop
+spec:
+  selector: {}                     # empty: every workload in the namespace
+  schedule: "0 9 * * 1"            # Mondays at 09:00; it also runs once when created
+  thresholds:
+    minChangePercent: 15           # ignore smaller changes
+    maxDecreasePercent: 50         # cap on one CPU decrease
+    maxMemoryDecreasePercent: 25   # cap on one memory decrease
+    minObservationDays: 7          # skip workloads whose VPA is younger
+  bounds:
+    cpu: {min: 50m}
+    memory: {min: 64Mi}
+  limits:
+    strategy: requestsOnly         # requestsOnly | keepRatio
+  pullRequest:
+    groupBy: application           # application | namespace | workload
+    labels: [right-sizing]         # must exist in the repository
+    snoozeOnCloseDays: 30          # a closed pull request is a rejection

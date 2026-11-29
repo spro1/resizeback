@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: api
+          resources: {{- toYaml .Values.api.resources | nindent 12 }}
+        - name: sidecar
+          image: sidecar
+          resources: {{- toYaml .Values.sidecar.resources | nindent 12 }}
+        - name: fixed
+          image: fixed
+          resources:
+            requests:
+              cpu: 10m
+---
+{{- range list "worker-a" "worker-b" }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ . }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: worker
+          resources: {{- toYaml $.Values.worker.resources | nindent 12 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agent
+spec:
+  template:
+    spec:
+      containers:
+        - name: agent
+          image: agent
+{{- if .Values.agent.resources }}
+          resources: {{- toYaml .Values.agent.resources | nindent 12 }}
+{{- end }}
+---
+# keda style: resources is the parent key, and the template also references .Values.resources
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: operator
+spec:
+  template:
+    spec:
+      containers:
+        - name: operator
+          image: operator
+          resources:
+{{- if .Values.resources.operator }}
+{{- toYaml .Values.resources.operator | nindent 12 }}
+{{- else }}
+{{- toYaml .Values.resources | nindent 12 }}
+{{- end }}
+---
+# wikimedia style: the key replaces a default that also carries limits
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proxy
+spec:
+  template:
+    spec:
+      containers:
+        - name: proxy
+          image: proxy
+          resources: {{- toYaml (.Values.proxy.resources | default (dict "requests" (dict "cpu" "200m") "limits" (dict "cpu" "500m"))) | nindent 12 }}

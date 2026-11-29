@@ -1,0 +1,20 @@
+api:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+sidecar:
+  resources: {}
+worker:
+  resources: {}
+resources:
+  operator:
+    limits:
+      cpu: 1
+agent: {}
+  # resources:
+  #   requests:
+  #     cpu: 100m
+proxy: {}

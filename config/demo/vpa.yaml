@@ -1,0 +1,8 @@
+# README demo, step 1: a VPA for the sample workload, recommending only.
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: prod-web
+spec:
+  targetRef: {apiVersion: apps/v1, kind: Deployment, name: prod-web}
+  updatePolicy: {updateMode: "Off"}

@@ -1,0 +1,21 @@
+# Workloads managed by Argo CD get one of these automatically. Write one by hand when
+# no CD tool is involved or when detection gets it wrong.
+apiVersion: resizeback.io/v1alpha1
+kind: SourceBinding
+metadata:
+  name: api
+  namespace: shop
+spec:
+  targetRef:
+    kind: Deployment
+    name: api
+  git:
+    repoURL: https://github.com/acme/deploy
+    revision: main
+  path: charts/shop          # Chart.yaml: Helm. kustomization.yaml: Kustomize. Otherwise plain manifests.
+  helm:
+    releaseName: shop
+    valueFiles: [values.yaml, values-prod.yaml]   # the last file is edited
+  containers:                # optional: skip values key detection
+    - name: api
+      resourcesPath: api.resources

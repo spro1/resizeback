@@ -1,0 +1,16 @@
+api:
+  replicas: 2
+  # Sized for the launch-day peak. Nobody has looked at it since.
+  resources:
+    requests:
+      cpu: 500m      # per pod
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+worker:
+  resources:
+    requests:
+      cpu: 50m       # a guess
+      memory: 64Mi

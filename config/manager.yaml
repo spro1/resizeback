@@ -1,0 +1,86 @@
+# Apply together with config/crd and config/rbac. The namespace must match the one in config/rbac/role.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: resizeback-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: resizeback
+  namespace: resizeback-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: resizeback
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: resizeback
+subjects:
+  - kind: ServiceAccount
+    name: resizeback
+    namespace: resizeback-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: resizeback
+  namespace: resizeback-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: resizeback
+subjects:
+  - kind: ServiceAccount
+    name: resizeback
+    namespace: resizeback-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: resizeback
+  namespace: resizeback-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: resizeback
+  template:
+    metadata:
+      labels:
+        app: resizeback
+    spec:
+      serviceAccountName: resizeback
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: resizeback:dev
+          args: [--leader-elect]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp # repositories are cloned here
+      volumes:
+        - name: tmp
+          emptyDir: {}

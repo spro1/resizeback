@@ -1,0 +1,23 @@
+# README demo, step 2: where the workload lives in Git, and a dry-run policy.
+apiVersion: resizeback.io/v1alpha1
+kind: SourceBinding
+metadata:
+  name: prod-web
+spec:
+  targetRef: {kind: Deployment, name: prod-web}
+  git:
+    repoURL: https://github.com/spro1/resizeback
+    revision: main
+  path: demo/kustomize/overlays/prod
+---
+apiVersion: resizeback.io/v1alpha1
+kind: ResizePolicy
+metadata:
+  name: demo
+spec:
+  selector: {}
+  schedule: "0 9 * * 1"
+  thresholds:
+    minObservationDays: 0   # demo only: do not wait for a week of usage
+  pullRequest:
+    dryRun: true            # record what would be proposed, push nothing

@@ -1,0 +1,15 @@
+# Defaults. Production overrides are in values-prod.yaml.
+api:
+  image: nginx:1.29-alpine
+  replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+worker:
+  image: busybox:1.37
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
