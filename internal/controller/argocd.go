@@ -47,7 +47,9 @@ func (a ArgoCD) Resolve(ctx context.Context, w metav1.ObjectMeta) (*SourceLocati
 	// Tracking annotation "<app>:<group>/<kind>:<ns>/<name>" ("<ns>_<app>" for apps in other
 	// namespaces), otherwise the instance label.
 	ns, name := a.Namespace, w.Labels["app.kubernetes.io/instance"]
+	byLabel := true
 	if id := w.Annotations["argocd.argoproj.io/tracking-id"]; id != "" {
+		byLabel = false
 		name, _, _ = strings.Cut(id, ":")
 		if appNS, appName, ok := strings.Cut(name, "_"); ok {
 			ns, name = appNS, appName
@@ -64,6 +66,19 @@ func (a ArgoCD) Resolve(ctx context.Context, w metav1.ObjectMeta) (*SourceLocati
 		}
 		return nil, err
 	}
+	// The instance label is also what Helm puts on a release. Without the tracking annotation,
+	// believe it only when the Application lists this workload among its resources.
+	if byLabel {
+		listed := false
+		resources, _, _ := unstructured.NestedSlice(app.Object, "status", "resources")
+		for _, r := range resources {
+			m, _ := r.(map[string]any)
+			listed = listed || (m["name"] == w.Name && m["namespace"] == w.Namespace && m["group"] == "apps")
+		}
+		if !listed {
+			return nil, ErrNotManaged
+		}
+	}
 	unsupported := func(what string) error {
 		return fmt.Errorf("%w: Argo CD Application %s/%s uses %s", core.ErrUnsupported, ns, name, what)
 	}
@@ -76,10 +91,14 @@ func (a ArgoCD) Resolve(ctx context.Context, w metav1.ObjectMeta) (*SourceLocati
 		return nil, unsupported("a chart from a Helm repository")
 	}
 	// Inline values override values files, so an edit to a file may not take effect.
-	for _, inline := range []string{"parameters", "values", "valuesObject"} {
+	for _, inline := range []string{"parameters", "fileParameters", "values", "valuesObject"} {
 		if v, found, _ := unstructured.NestedFieldNoCopy(src, "helm", inline); found && v != nil && v != "" {
 			return nil, unsupported("inline helm." + inline)
 		}
+	}
+	// Patches written in the Application are applied after the files, so a file edit may be overridden.
+	if v, found, _ := unstructured.NestedFieldNoCopy(src, "kustomize", "patches"); found && v != nil {
+		return nil, unsupported("inline kustomize.patches")
 	}
 	files, _, _ := unstructured.NestedStringSlice(src, "helm", "valueFiles")
 	for _, f := range files {

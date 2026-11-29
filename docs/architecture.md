@@ -71,13 +71,24 @@ With `spec.pullRequest.dryRun`, steps 1 to 5 run up to and including the verifie
 
 ### Branches and repeat runs
 
-The branch name is a function of the inputs: `resizeback/[<cluster>/]<namespace>/` followed by `app-<application>`, `_all` or the binding name, depending on `groupBy`. The same workloads therefore always land in the same pull request, which is updated in place instead of duplicated. Branches are force-pushed, so two clusters proposing to one repository must be told apart with `--cluster-name`. When a run produces the same content as the open pull request, nothing is pushed.
+The branch name is a function of the inputs:
+
+```
+resizeback/[<cluster>/]<namespace>/<policy>/<group>[@<revision>]
+```
+
+`<group>` is `app-<application>`, `_all` or the binding name, depending on `groupBy`. The same workloads therefore always land in the same pull request, which is updated in place instead of duplicated. Branches are force-pushed, which is why everything that distinguishes two groups is in the name; the one thing the operator cannot know is which cluster it runs in, so two clusters proposing to one repository must be told apart with `--cluster-name`.
+
+When a run produces the same content as the open pull request, nothing is pushed. When the branch is rebuilt without a workload that used to be in it (its edit failed this time, or it needs no change any more), that workload's proposal stops saying it is open there.
+
+A run has a deadline of 30 minutes and HTTP calls one of a minute, so a stalled Git host cannot block later runs. When the inputs cannot even be listed, the run is retried with backoff instead of counting as done.
 
 ## Deciding (`core.Decide`)
 
 For CPU and memory separately:
 
 - Start from the recommended request, raised to the policy's lower bound.
+- A container with a limit and no request is treated as requesting its limit, which is what Kubernetes does.
 - Never go below the current request minus the decrease cap (CPU 50% and memory 25% by default; too little memory kills a pod, too little CPU slows it). A large reduction therefore takes several merged pull requests.
 - Round up to whole millicores or mebibytes.
 - Drop the change when it is smaller than `minChangePercent`.
@@ -89,7 +100,7 @@ The format is decided by what is in the binding's path: a `kustomization.yaml` m
 
 ### The edit keeps the file as it was
 
-`core.Set` does not re-serialize YAML. It parses the file to find the line and column of the value, then splices the new text into the original bytes. Comments, blank lines, indentation, quoting and key order survive. After the splice both versions are parsed and compared: only the intended path may differ. Cases that cannot be edited this way with certainty, such as adding a key to a flow mapping, a value behind an anchor alias, or a path through a list, are refused.
+`core.Set` does not re-serialize YAML. It parses the file to find the line and column of the value, then splices the new text into the original bytes. Comments, blank lines, indentation, quoting and key order survive. After the splice both versions are parsed and compared: only the intended path may differ. Where the path crosses a list, the item is picked by its `name`, which is how a container is found in a manifest. Cases that cannot be edited this way with certainty are refused: adding a key inside a flow mapping, a value that is not a plain or quoted scalar on one line, a value that comes from an anchor.
 
 ### Helm: finding the values key
 
@@ -107,16 +118,18 @@ Every YAML file under the overlay directory that mentions a container of that na
 
 ### Plain manifests
 
-The file under the path that defines the workload is edited at `spec.template.spec.containers[name].resources`, in whichever document of the file holds it.
+The file under the path that defines the workload is edited at `spec.template.spec.containers[name].resources`, in whichever document of the file holds it. When two files define a workload of that kind and name, it is refused: which one is deployed cannot be known from the directory.
 
 ### What verification checks
 
 After any edit, the source is rendered again and compared with the render before it (`checkResult` and its callers):
 
 - the target container has exactly the wanted values;
-- its other requests and limits are what they were (a values key can replace a chart default that carried more than the field being set);
-- no other container's resources changed, and the set of rendered workloads is the same;
+- everything else in its `resources` is what it was, including resources other than CPU and memory (a values key can replace a chart default that carried more than the field being set);
+- no other container's resources changed, and the same containers are rendered. "Other" means every pod template in the output, also kinds and containers that are never proposed for: Jobs, CronJobs, init containers;
 - no request exceeds its limit.
+
+Helm values are read the way Helm reads them (YAML 1.1, where `no` and `off` are booleans), so the render that is checked is the render Helm would produce.
 
 Any failure means no file is written and no pull request is opened for that workload. The project's rule is that one wrong pull request costs more trust than many skipped ones.
 
@@ -148,7 +161,7 @@ type SourceResolver interface {
 }
 ```
 
-Its result is stored as a `SourceBinding`; everything after that is unaware of which tool produced it. Resolvers are enabled with `--resolvers`. The Argo CD resolver finds the Application from the tracking label or annotation on the workload and reads repository, path, release name and values files from `spec.source`.
+Its result is stored as a `SourceBinding`; everything after that is unaware of which tool produced it. Resolvers are enabled with `--resolvers`. The Argo CD resolver finds the Application from the tracking annotation on the workload, or from the `app.kubernetes.io/instance` label when the Application lists the workload among its resources (Helm puts the same label on its releases, so the label alone proves nothing). It reads repository, path, release name and values files from `spec.source`, and refuses Applications whose effective values are not all in files.
 
 **A new source format** is added inside `core`, next to Helm and Kustomize in `Source.format`, `Source.render` and `Source.Apply`.
 
@@ -161,7 +174,7 @@ Its result is stored as a `SourceBinding`; everything after that is unaware of w
 - **Cluster access is read-mostly.** The operator reads workloads, VPAs, HPAs and Argo CD Applications cluster-wide and Secrets in its own namespace only. It writes its own custom resources, events and its leader-election lease (`config/rbac/role.yaml`).
 - **The Git credential is the sensitive part.** It can write contents and pull requests. A GitHub App installed only on deployment repositories is preferred; the operator then mints a one-hour installation token per run.
 - **A namespace user can write a `SourceBinding`**, and so point the operator at any repository its credentials reach. What that buys them is limited to a pull request changing resource values, which still needs a reviewer.
-- **Repository content is untrusted input.** Only `https://` URLs are accepted, which rules out local paths and transports such as `ext::`. Files are opened through `os.Root`, so paths and symlinks cannot leave the checkout.
+- **Repository content is untrusted input.** Only `https://` URLs are accepted, which rules out local paths and transports such as `ext::`. Files are opened through `os.Root`, so paths and symlinks cannot leave the checkout. Helm loads charts with plain file access, so a chart containing a symbolic link that leaves the repository is refused before it is loaded; otherwise a template could read any file the operator can and show it in a proposal.
 - **Rendering fetches what the repository names**: chart dependencies and Kustomize remote bases. Whoever can write to a bound repository can make the operator contact hosts of their choice. An allow-list is on the roadmap.
 
 ## What it deliberately does not do

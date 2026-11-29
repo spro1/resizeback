@@ -3,7 +3,6 @@
 package core
 
 import (
-	"io"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -63,10 +62,7 @@ func Render(chartPath string, vals map[string]any, rel Release) (map[Container]m
 		for {
 			var doc map[string]any
 			if err := dec.Decode(&doc); err != nil {
-				if err != io.EOF {
-					// Not YAML: skip the file. If the target was in it, that shows up as a missing container.
-				}
-				break
+				break // end of file, or not YAML: if the target was in it, that shows up as a missing container
 			}
 			workloadContainers(doc, out)
 		}
@@ -74,20 +70,31 @@ func Render(chartPath string, vals map[string]any, rel Release) (map[Container]m
 	return out, nil
 }
 
+// InitPrefix marks init containers in Container.Container. They are compared when an edit is
+// verified but never proposed for: no recommendation carries such a name.
+const InitPrefix = "init:"
+
 // workloadContainers collects the resources of each container in one manifest document.
+// Every kind with a pod template is collected, not only the kinds proposals are made for:
+// an edit that also moves a CronJob or an init container must not pass as touching nothing else.
 func workloadContainers(doc map[string]any, out map[Container]map[string]any) {
 	kind, _ := doc["kind"].(string)
-	// shortcut: only the three kinds VPA usually targets; add the pod spec path of CronJob and others when needed
-	if kind != "Deployment" && kind != "StatefulSet" && kind != "DaemonSet" {
-		return
-	}
 	wname, _ := dig(doc, "metadata", "name").(string)
-	cs, _ := dig(doc, "spec", "template", "spec", "containers").([]any)
-	for _, raw := range cs {
-		cm, _ := raw.(map[string]any)
-		cname, _ := cm["name"].(string)
-		res, _ := cm["resources"].(map[string]any)
-		out[Container{kind, wname, cname}] = res
+	pod := dig(doc, "spec", "template", "spec")
+	switch kind {
+	case "CronJob":
+		pod = dig(doc, "spec", "jobTemplate", "spec", "template", "spec")
+	case "Pod":
+		pod = doc["spec"]
+	}
+	for field, prefix := range map[string]string{"containers": "", "initContainers": InitPrefix} {
+		cs, _ := dig(pod, field).([]any)
+		for _, raw := range cs {
+			cm, _ := raw.(map[string]any)
+			cname, _ := cm["name"].(string)
+			res, _ := cm["resources"].(map[string]any)
+			out[Container{kind, wname, prefix + cname}] = res
+		}
 	}
 }
 

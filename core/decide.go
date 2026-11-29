@@ -68,6 +68,10 @@ func Decide(cur map[string]any, rec map[string]resource.Quantity, skip map[strin
 			maxDecrease = p.MaxMemoryDecrease
 		}
 		req, hasReq := quantityAt(cur, "requests", name)
+		lim, hasLim := quantityAt(cur, "limits", name)
+		if !hasReq && hasLim { // Kubernetes defaults the request to the limit
+			req, hasReq = lim, true
+		}
 		if hasReq {
 			want = math.Max(want, req*(1-maxDecrease/100))
 		}
@@ -77,7 +81,6 @@ func Decide(cur map[string]any, rec map[string]resource.Quantity, skip map[strin
 		}
 		changes["requests."+name] = format(name, want)
 
-		lim, hasLim := quantityAt(cur, "limits", name)
 		if !hasLim {
 			continue
 		}

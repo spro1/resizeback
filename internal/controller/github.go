@@ -19,6 +19,9 @@ import (
 	"time"
 )
 
+// No request to a Git host is worth waiting longer for.
+var httpClient = &http.Client{Timeout: time.Minute}
+
 // github makes the few REST calls needed to open, update and inspect pull requests.
 type github struct{ api, token, owner, repo string }
 
@@ -66,7 +69,7 @@ func call(ctx context.Context, method, url, bearer string, in, out any) error {
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}

@@ -1,8 +1,19 @@
 # resizeback
 
+[![ci](https://github.com/spro1/resizeback/actions/workflows/ci.yaml/badge.svg)](https://github.com/spro1/resizeback/actions/workflows/ci.yaml)
+
 A Kubernetes operator that writes resource recommendations back to Git as pull requests.
 
-Vertical Pod Autoscaler knows what your workloads actually use, but in a GitOps setup it cannot apply that: if it changes pods directly, the cluster drifts from Git and the CD tool reverts it. This operator closes the loop the GitOps way. It finds the file a workload's `resources` come from, edits only those values, and opens a pull request. Nothing in the cluster changes until a person merges it and the existing CD tool (Argo CD, for example) syncs.
+The Vertical Pod Autoscaler knows what your workloads actually use. In a GitOps setup it cannot act on that: if it changes pods directly, the cluster drifts from Git and the CD tool puts the old values back. So the recommendations sit in a dashboard, and someone edits values files by hand, or nobody does.
+
+resizeback closes that loop the GitOps way. It finds the file a container's `resources` come from, edits only those values, checks by rendering that the edit does exactly what was intended, and opens a pull request. Nothing changes in the cluster until a person merges it and your CD tool syncs.
+
+- **Works on the real source**: Helm values files, Kustomize patches and plain manifests. For Helm, the values key behind a container is detected by rendering, not guessed from its name.
+- **Leaves the file alone**: comments, ordering and formatting stay. Only the values change.
+- **Refuses when unsure**: if it cannot prove an edit is right, it opens no pull request and says why.
+- **Stays out of the cluster**: it reads workloads and recommendations. It writes only its own resources.
+
+Status: alpha (`v1alpha1`), before the first tagged release. Start with dry-run mode.
 
 ## What a pull request looks like
 
@@ -63,60 +74,49 @@ To get real pull requests, point a `SourceBinding` at a repository of your own, 
 ## How it works
 
 ```
-VPA recommendation      ResizePolicy            Git repository             Git host
-        │                     │                       │                       │
-        ▼                     ▼                       ▼                       ▼
- 1. read usage ──▶ 2. decide (core) ──▶ 3. edit and verify (core) ──▶ 4. pull request
-                          ▲                       ▲
-                          │                       │
-                   thresholds, bounds       SourceBinding: from the CD tool
-                                            (Argo CD) or written by hand
+ VPA recommendation ─┐
+                     ├─▶ decide ─▶ edit the file ─▶ render and verify ─▶ pull request ─▶ you merge ─▶ CD syncs
+ ResizePolicy ───────┘                  ▲
+                                        │
+                     SourceBinding: where the workload lives in Git,
+                     found through Argo CD or written by hand
 ```
 
+1. On a `ResizePolicy`'s schedule, the operator reads the namespace's Deployments, StatefulSets and DaemonSets and their VPA recommendations.
+2. It finds where each workload comes from, a `SourceBinding`: from the Argo CD Application that manages it, or from one you wrote.
+3. It decides what to propose: small differences are ignored, and one step never cuts CPU by more than 50% or memory by more than 25%.
+4. It clones the repository, edits the values, renders again, and checks that the target container got the wanted values and nothing else moved.
+5. It opens one pull request per application, or updates the one that is already open, and records the state in a `ResizeProposal`. Closing the pull request means no: it will not ask again for 30 days.
 
-1. On each `ResizePolicy` schedule, it reads the Deployments, StatefulSets and DaemonSets of the namespace and their VPA recommendations.
-2. It finds where each workload comes from (a `SourceBinding`): from the Argo CD Application that manages it, or from a binding written by hand.
-3. It clones the repository and changes only the relevant values in Helm values files, Kustomize patches or plain manifests. Comments and formatting are untouched.
-4. It renders the result again and checks that the target container, and nothing else, got the wanted values. When it is not certain, it opens no pull request.
-5. It opens or updates one pull request per application and records the state in a `ResizeProposal`.
+All numbers are per-policy settings. Details: [docs/architecture.md](docs/architecture.md).
 
-For Helm, the values key behind a container's resources is detected, not guessed: the chart is rendered with a marker value in every candidate key to see which container receives it.
+## Documentation
 
-## Install
+| | |
+| --- | --- |
+| [docs/usage.md](docs/usage.md) | Install, credentials, policies, bindings, reading results, the CLI |
+| [docs/architecture.md](docs/architecture.md) | How it is built, how edits are verified, where new CD tools and Git hosts plug in |
+| [docs/demo.md](docs/demo.md) | A recorded run on three repositories, with the pull requests it opened |
+| [demo/](demo) | The sample applications used above |
+
+## How it compares
+
+| | Finds recommendations | Changes the workload | Fits GitOps |
+| --- | --- | --- | --- |
+| VPA in `Auto` mode | yes | directly, in the cluster | no: the cluster drifts from Git |
+| VPA in `Off` mode, Goldilocks, KRR | yes | no: they report, you edit | yes, by hand |
+| resizeback | no: it uses VPA's (or KRR's, in the CLI) | through a pull request | yes |
+
+It does not compute recommendations and does not replace those tools. It takes their output the last step.
+
+## Without the operator
+
+The same logic is available as a CLI for CI or a quick look, and as a Go package ([`core/`](core)) that imports no Kubernetes client, CD tool or Git host:
 
 ```sh
-docker build -t resizeback:dev .
-kubectl apply -f config/crd -f config/manager.yaml -f config/rbac
-kubectl apply -f config/samples/git-credentials.yaml   # after filling in credentials
-kubectl apply -f config/samples/policy.yaml
-kubectl get resizepolicy,sourcebinding,resizeproposal -A
+go build ./cmd/resizeback
+./resizeback detect -chart demo/helm/charts/shop -values demo/helm/charts/shop/values-prod.yaml
 ```
-
-The VPA recommender must be installed, and each workload needs a VerticalPodAutoscaler object (`updateMode: "Off"` is enough).
-
-To see what would be proposed before giving the operator write access, set `spec.pullRequest.dryRun: true` on the policy: nothing is pushed, and the result shows up in `kubectl get resizeproposal` with phase `DryRun`.
-
-When several clusters propose to the same repository, start each operator with a different `--cluster-name`. It goes into the branch name, and branches are force-pushed.
-
-## CLI
-
-The same core logic without an operator, for CI or a quick look:
-
-```sh
-# Which values key sets each container's resources?
-go run ./cmd/resizeback detect -chart ./charts/shop -values values-prod.yaml
-
-# Change one container.
-go run ./cmd/resizeback set -chart ./charts/shop -values values-prod.yaml \
-  -workload Deployment/api -container api -cpu 200m -memory 640Mi
-
-# Apply a KRR result (`krr simple -f json`) to a checkout.
-go run ./cmd/resizeback krr -f krr.json -path charts/shop -values values.yaml,values-prod.yaml -release shop
-```
-
-## The core package
-
-Deciding, editing and verifying (the two `core` boxes in the diagram) live in [`core/`](core), which imports no Kubernetes client, CD tool, recommendation source or Git host. The operator and the CLI are two callers of it, and it can be used from other tools:
 
 ```go
 src := core.Source{Root: "/path/to/checkout", Path: "charts/shop",
@@ -125,14 +125,26 @@ src := core.Source{Root: "/path/to/checkout", Path: "charts/shop",
 // What Git says the container gets now.
 current, err := src.Current("Deployment", "api")
 
-// Edit the file that sets it. Nothing is written unless re-rendering confirms the edit.
+// Edit the file that sets it. Nothing is written unless rendering confirms the edit.
 file, err := src.Apply(core.Container{Kind: "Deployment", Name: "api", Container: "api"},
 	core.Changes{"requests.cpu": "200m"})
 ```
 
-`core.Decide` turns a recommendation and a policy into such changes. `core.Detect` reports which Helm values key sets each container's resources.
+## Not supported yet
 
-## Development
+Flux, GitLab, Argo CD multi-source Applications, ApplicationSets and inline Helm values, charts pulled from a Helm repository, Kustomize overlays that have no patch for the container, CronJobs and init containers. See the [roadmap](ROADMAP.md).
+
+## Security
+
+- The operator holds a Git credential that can write contents and pull requests. Prefer a GitHub App installed only on the deployment repositories.
+- Rendering runs Helm templates and Kustomize builds from the repositories it is pointed at, and downloads the chart dependencies and remote bases they name.
+- Only `https://` repository URLs are accepted, and files are opened so that paths cannot leave the checkout.
+
+More in the [architecture document](docs/architecture.md#security-model). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+Issues labeled [`good first issue`](https://github.com/spro1/resizeback/labels/good%20first%20issue) are sized for a first contribution, and adapters for other CD tools and Git hosts are [wanted](https://github.com/spro1/resizeback/labels/help%20wanted). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```sh
 make test       # unit and controller tests; needs git, no cluster
@@ -140,16 +152,6 @@ make generate   # after editing api/: deepcopy, CRDs, RBAC
 make survey     # measure values key detection on public Helm charts
 ```
 
-## Not supported yet
-
-Flux, GitLab, Argo CD multi-source Applications, ApplicationSets and inline Helm values, charts pulled from a Helm repository, Kustomize overlays that have no patch for the container, CronJobs and init containers.
-
-## Security notes
-
-- The operator holds a Git credential with write access to contents and pull requests. Prefer a GitHub App installed only on the deployment repositories.
-- Rendering runs Helm templates and Kustomize builds from the repositories it is pointed at, and downloads the chart dependencies and remote bases they name.
-- Only `https://` repository URLs are accepted, and files are opened so that paths cannot leave the checkout.
-
 ## License
 
-Apache 2.0. See [docs/architecture.md](docs/architecture.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md).
+Apache 2.0.

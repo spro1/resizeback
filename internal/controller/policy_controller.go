@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/robfig/cron/v3"
 	"github.com/spro1/resizeback/api/v1alpha1"
 	"github.com/spro1/resizeback/core"
-	"github.com/robfig/cron/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -52,7 +52,8 @@ type PolicyReconciler struct {
 	AllowAnyRepoURL bool
 }
 
-// +kubebuilder:rbac:groups=resizeback.io,resources=resizepolicies;sourcebindings;resizeproposals,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=resizeback.io,resources=resizepolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=resizeback.io,resources=sourcebindings;resizeproposals,verbs=get;list;create;update
 // +kubebuilder:rbac:groups=resizeback.io,resources=resizepolicies/status;sourcebindings/status;resizeproposals/status,verbs=get;update
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets;daemonsets,verbs=get;list
 // +kubebuilder:rbac:groups=autoscaling.k8s.io,resources=verticalpodautoscalers,verbs=get;list
@@ -85,7 +86,19 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{RequeueAfter: next.Sub(now)}, nil
 		}
 	}
-	pol.Status.Message = r.run(ctx, &pol, now)
+	// shortcut: one deadline for the whole run, so a stalled Git host cannot block the only
+	// worker forever; make it a flag if a namespace legitimately needs longer
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	msg, err := r.run(runCtx, &pol, now)
+	pol.Status.Message = msg
+	if err != nil { // nothing was evaluated: say why and retry with backoff instead of waiting for the schedule
+		pol.Status.Message = err.Error()
+		if uerr := r.Status().Update(ctx, &pol); uerr != nil {
+			return ctrl.Result{}, uerr
+		}
+		return ctrl.Result{}, err
+	}
 	pol.Status.LastRunTime = &metav1.Time{Time: now}
 	pol.Status.ObservedGeneration = pol.Generation
 	if err := r.Status().Update(ctx, &pol); err != nil {
@@ -128,31 +141,32 @@ type runState struct {
 var vpaGVK = schema.GroupVersionKind{Group: "autoscaling.k8s.io", Version: "v1", Kind: "VerticalPodAutoscalerList"}
 
 // run evaluates a policy once and returns a summary. One workload failing does not stop the rest.
-func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, now time.Time) string {
+// An error means the inputs could not be read and nothing was evaluated.
+func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, now time.Time) (string, error) {
 	logger := log.FromContext(ctx)
 	sel, err := metav1.LabelSelectorAsSelector(&pol.Spec.Selector)
 	if err != nil {
-		return "invalid selector: " + err.Error()
+		return "invalid selector: " + err.Error(), nil
 	}
 	workloads, err := r.workloads(ctx, pol.Namespace, sel)
 	if err != nil {
-		return "cannot list workloads: " + err.Error()
+		return "", fmt.Errorf("cannot list workloads: %w", err)
 	}
 	vpas := &unstructured.UnstructuredList{}
 	vpas.SetGroupVersionKind(vpaGVK)
 	if err := r.Reader.List(ctx, vpas, client.InNamespace(pol.Namespace)); err != nil {
 		if meta.IsNoMatchError(err) {
-			return "the VerticalPodAutoscaler CRD is not installed; install the VPA recommender"
+			return "the VerticalPodAutoscaler CRD is not installed; install the VPA recommender", nil
 		}
-		return "cannot list VerticalPodAutoscalers: " + err.Error()
+		return "", fmt.Errorf("cannot list VerticalPodAutoscalers: %w", err)
 	}
 	var hpas autoscalingv2.HorizontalPodAutoscalerList
 	if err := r.Reader.List(ctx, &hpas, client.InNamespace(pol.Namespace)); err != nil {
-		return "cannot list HorizontalPodAutoscalers: " + err.Error()
+		return "", fmt.Errorf("cannot list HorizontalPodAutoscalers: %w", err)
 	}
 	var bindings v1alpha1.SourceBindingList
 	if err := r.Reader.List(ctx, &bindings, client.InNamespace(pol.Namespace)); err != nil {
-		return "cannot list SourceBindings: " + err.Error()
+		return "", fmt.Errorf("cannot list SourceBindings: %w", err)
 	}
 
 	st := &runState{repos: map[string]*repo{}, tokens: map[string]string{}}
@@ -226,23 +240,30 @@ func (r *PolicyReconciler) run(ctx context.Context, pol *v1alpha1.ResizePolicy, 
 	if pol.Spec.PullRequest.DryRun {
 		verb = "would be opened or updated (dry run)"
 	}
-	return fmt.Sprintf("%d workloads checked, %d pull requests %s, %d failed", len(workloads), published, verb, failed)
+	return fmt.Sprintf("%d workloads checked, %d pull requests %s, %d failed", len(workloads), published, verb, failed), nil
 }
 
-// branch names the pull request a SourceBinding's workload goes into.
+// branch names the pull request a SourceBinding's workload goes into. Branches are
+// force-pushed, so everything that makes two groups different has to be in the name:
+// cluster, namespace, policy, the group itself and the base revision.
 func branch(cluster string, pol *v1alpha1.ResizePolicy, sb *v1alpha1.SourceBinding) string {
-	prefix := "resizeback/"
+	name := "resizeback/"
 	if cluster != "" {
-		prefix += cluster + "/"
+		name += cluster + "/"
 	}
-	prefix += sb.Namespace + "/"
+	name += sb.Namespace + "/" + pol.Name + "/"
 	switch app := sb.Labels[v1alpha1.ApplicationLabel]; {
 	case pol.Spec.PullRequest.GroupBy == "namespace":
-		return prefix + "_all"
+		name += "_all"
 	case pol.Spec.PullRequest.GroupBy != "workload" && app != "":
-		return prefix + "app-" + app
+		name += "app-" + app
+	default:
+		name += sb.Name
 	}
-	return prefix + sb.Name
+	if rev := sb.Spec.Git.Revision; rev != "" && rev != "HEAD" {
+		name += "@" + rev
+	}
+	return name
 }
 
 func (r *PolicyReconciler) workloads(ctx context.Context, ns string, sel labels.Selector) ([]workload, error) {
@@ -364,7 +385,7 @@ func (r *PolicyReconciler) binding(ctx context.Context, existing []v1alpha1.Sour
 		}
 		return sb, nil
 	}
-	return sb, nil
+	return nil, nil // nothing manages it any more; a binding a resolver left behind is not used
 }
 
 // plan works out what to propose for one workload. It returns nil when there is nothing to do.
@@ -394,6 +415,10 @@ func (r *PolicyReconciler) plan(ctx context.Context, pol *v1alpha1.ResizePolicy,
 		p.prop = &prop
 	case !apierrors.IsNotFound(err):
 		return nil, err
+	}
+	if p.prop != nil && prop.Status.PullRequestURL != "" &&
+		!strings.Contains(strings.ToLower(prop.Status.PullRequestURL), strings.ToLower("/"+gh.owner+"/"+gh.repo+"/pull/")) {
+		prop.Status = v1alpha1.ResizeProposalStatus{} // the binding moved to another repository: that pull request is not ours to follow
 	}
 	if p.prop != nil && prop.Status.Phase == v1alpha1.PhasePROpen {
 		pr, err := gh.state(ctx, prop.Status.PullRequestURL)
@@ -512,8 +537,8 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 		done = append(done, p)
 	}
 	// Pushing the same content again only notifies reviewers.
-	// shortcut: a member that dropped out of the group stays in the open pull request until
-	// another member changes; track group membership if that matters
+	// shortcut: when every remaining member is unchanged, a member that dropped out stays in
+	// the open pull request until another one changes; compare membership too if that matters
 	same := true
 	for _, p := range done {
 		same = same && p.unchanged()
@@ -549,9 +574,26 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 			log.FromContext(ctx).Info("cannot label the pull request", "url", pr.HTMLURL, "reason", err.Error())
 		}
 	}
+	in := map[string]bool{}
 	for _, p := range done {
+		in[p.sb.Name] = true
 		if err := r.record(ctx, p, pr.HTMLURL); err != nil {
 			errs[p] = err
+		}
+	}
+	// The branch was rebuilt from these members only. A workload that was in the pull request
+	// before and is not now (it failed this time, or needs no change any more) must not go on
+	// saying it is open there.
+	var props v1alpha1.ResizeProposalList
+	if err := r.Reader.List(ctx, &props, client.InNamespace(pol.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "cannot list ResizeProposals")
+	}
+	for i := range props.Items {
+		if prop := &props.Items[i]; !in[prop.Name] && prop.Status.Phase == v1alpha1.PhasePROpen && prop.Status.PullRequestURL == pr.HTMLURL {
+			prop.Status = v1alpha1.ResizeProposalStatus{}
+			if err := r.Status().Update(ctx, prop); err != nil {
+				log.FromContext(ctx).Error(err, "cannot clear a stale ResizeProposal", "name", prop.Name)
+			}
 		}
 	}
 	return true, errs

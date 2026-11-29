@@ -249,14 +249,14 @@ func TestReconcile(t *testing.T) {
 	// Helm: the comment survives; cpu is capped at -50%, memory (1Gi from the layer below) at -25%
 	// and added as a new key; the agent's key, absent from every values file, is appended.
 	want := "# production\napi:\n  resources:\n    requests:\n      cpu: 250m # generous\n      memory: 768Mi\nagent:\n  resources:\n    requests:\n      cpu: 100m\n      memory: 100Mi\n"
-	if got := git(t, remote, "show", "resizeback/shop/app-shop:charts/shop/values-prod.yaml"); got+"\n" != want {
+	if got := git(t, remote, "show", "resizeback/shop/default/app-shop@main:charts/shop/values-prod.yaml"); got+"\n" != want {
 		t.Errorf("values-prod.yaml:\n%s", got)
 	}
-	if n := git(t, remote, "rev-list", "--count", "main..resizeback/shop/app-shop"); n != "2" {
+	if n := git(t, remote, "rev-list", "--count", "main..resizeback/shop/default/app-shop@main"); n != "2" {
 		t.Errorf("want one commit per workload, got %s", n)
 	}
 	// Manifest: cpu is left alone because the HPA scales on it; only memory moves.
-	if got := git(t, remote, "show", "resizeback/shop/web:plain/web.yaml"); got+"\n" != strings.Replace(webManifest, "memory: 1Gi", "memory: 768Mi", 1) {
+	if got := git(t, remote, "show", "resizeback/shop/default/web:plain/web.yaml"); got+"\n" != strings.Replace(webManifest, "memory: 1Gi", "memory: 768Mi", 1) {
 		t.Errorf("web.yaml:\n%s", got)
 	}
 	if got := git(t, remote, "show", "main:plain/web.yaml"); got+"\n" != webManifest {
@@ -295,18 +295,18 @@ func TestReconcile(t *testing.T) {
 
 	// 3. Next week: same proposal as the open pull request, so no push and no update,
 	// even though one member of the group keeps failing.
-	sha := git(t, remote, "rev-parse", "resizeback/shop/app-shop")
+	sha := git(t, remote, "rev-parse", "resizeback/shop/default/app-shop@main")
 	now = now.Add(7 * 24 * time.Hour)
 	if msg := reconcile(); msg != "5 workloads checked, 0 pull requests opened or updated, 1 failed" {
 		t.Errorf("message: %s", msg)
 	}
-	if gh.created != 2 || gh.patched != 0 || git(t, remote, "rev-parse", "resizeback/shop/app-shop") != sha {
+	if gh.created != 2 || gh.patched != 0 || git(t, remote, "rev-parse", "resizeback/shop/default/app-shop@main") != sha {
 		t.Errorf("same proposal was pushed again: created=%d patched=%d", gh.created, gh.patched)
 	}
 
 	// 4. A person closes the application's pull request: its workloads are snoozed.
 	closed := now
-	pr := gh.openPR("resizeback/shop/app-shop")
+	pr := gh.openPR("resizeback/shop/default/app-shop@main")
 	pr.State, pr.ClosedAt = "closed", &closed
 	now = now.Add(7 * 24 * time.Hour)
 	reconcile()
@@ -330,16 +330,20 @@ func TestBranch(t *testing.T) {
 		return s
 	}
 	pol := func(groupBy string) *v1alpha1.ResizePolicy {
-		return &v1alpha1.ResizePolicy{Spec: v1alpha1.ResizePolicySpec{PullRequest: v1alpha1.PullRequestSpec{GroupBy: groupBy}}}
+		return &v1alpha1.ResizePolicy{ObjectMeta: metav1.ObjectMeta{Name: "default"}, Spec: v1alpha1.ResizePolicySpec{PullRequest: v1alpha1.PullRequestSpec{GroupBy: groupBy}}}
 	}
-	for _, tc := range []struct{ cluster, groupBy, name, app, want string }{
-		{"", "", "deployment-api", "shop", "resizeback/shop/app-shop"},
-		{"", "", "web", "", "resizeback/shop/web"}, // no application: falls back to the workload
-		{"", "workload", "deployment-api", "shop", "resizeback/shop/deployment-api"},
-		{"", "namespace", "deployment-api", "shop", "resizeback/shop/_all"},
-		{"prod-kr", "", "deployment-api", "shop", "resizeback/prod-kr/shop/app-shop"},
+	for _, tc := range []struct{ cluster, groupBy, name, app, rev, want string }{
+		{"", "", "deployment-api", "shop", "", "resizeback/shop/default/app-shop"},
+		{"", "", "web", "", "", "resizeback/shop/default/web"}, // no application: falls back to the workload
+		{"", "workload", "deployment-api", "shop", "", "resizeback/shop/default/deployment-api"},
+		{"", "namespace", "deployment-api", "shop", "", "resizeback/shop/default/_all"},
+		{"prod-kr", "", "deployment-api", "shop", "", "resizeback/prod-kr/shop/default/app-shop"},
+		// Two base branches in one group would otherwise force-push over each other.
+		{"", "namespace", "deployment-api", "shop", "staging", "resizeback/shop/default/_all@staging"},
 	} {
-		if got := branch(tc.cluster, pol(tc.groupBy), sb(tc.name, tc.app)); got != tc.want {
+		b := sb(tc.name, tc.app)
+		b.Spec.Git.Revision = tc.rev
+		if got := branch(tc.cluster, pol(tc.groupBy), b); got != tc.want {
 			t.Errorf("%+v: got %s", tc, got)
 		}
 	}
@@ -356,7 +360,7 @@ func TestArgoCDUnsupported(t *testing.T) {
 			"metadata": map[string]any{"name": "shop", "namespace": "argocd"}, "spec": source,
 		}}
 		c := fake.NewClientBuilder().WithObjects(app).Build()
-		_, err := ArgoCD{Reader: c, Namespace: "argocd"}.Resolve(context.Background(), metav1.ObjectMeta{Labels: map[string]string{"app.kubernetes.io/instance": "shop"}})
+		_, err := ArgoCD{Reader: c, Namespace: "argocd"}.Resolve(context.Background(), metav1.ObjectMeta{Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:shop/api"}})
 		if err == nil || !strings.Contains(err.Error(), core.ErrUnsupported.Error()) {
 			t.Errorf("%s: %v", name, err)
 		}

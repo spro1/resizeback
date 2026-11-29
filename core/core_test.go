@@ -97,12 +97,12 @@ func TestApply(t *testing.T) {
 		ct Container
 		ch Changes
 	}{
-		"shared key":       {Container{"StatefulSet", "worker-a", "worker"}, Changes{"requests.cpu": "1"}},
-		"no key":           {Container{"Deployment", "api", "fixed"}, Changes{"requests.cpu": "1"}},
-		"above the limit":  {api, Changes{"requests.memory": "4Gi"}},
-		"bad quantity":     {api, Changes{"requests.cpu": "abc"}},
-		"bad field":        {api, Changes{"requests.gpu": "1"}},
-		"unknown container":{Container{"Deployment", "api", "nope"}, Changes{"requests.cpu": "1"}},
+		"shared key":        {Container{"StatefulSet", "worker-a", "worker"}, Changes{"requests.cpu": "1"}},
+		"no key":            {Container{"Deployment", "api", "fixed"}, Changes{"requests.cpu": "1"}},
+		"above the limit":   {api, Changes{"requests.memory": "4Gi"}},
+		"bad quantity":      {api, Changes{"requests.cpu": "abc"}},
+		"bad field":         {api, Changes{"requests.gpu": "1"}},
+		"unknown container": {Container{"Deployment", "api", "nope"}, Changes{"requests.cpu": "1"}},
 	} {
 		if _, err := apply(tc.ct, tc.ch); err == nil {
 			t.Errorf("%s: should fail", name)

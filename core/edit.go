@@ -91,8 +91,12 @@ func decodeAll(src []byte) ([]*yaml.Node, []map[string]any, error) {
 
 func set(src string, doc *yaml.Node, path []string, value string) (string, error) {
 	lines := strings.SplitAfter(src, "\n")
+	eol := "\n"
+	if strings.Contains(src, "\r\n") {
+		eol = "\r\n"
+	}
 	if doc == nil || len(doc.Content) == 0 {
-		return insert(lines, len(lines), 0, path, value), nil
+		return insert(lines, len(lines), 0, path, value, eol), nil
 	}
 	cur := doc.Content[0]
 	for i, key := range path {
@@ -128,7 +132,7 @@ func set(src string, doc *yaml.Node, path []string, value string) (string, error
 				return "", fmt.Errorf("will not add a key inside a flow mapping ({...})")
 			}
 			indent := cur.Content[0].Column - 1
-			return insert(lines, endOfBlock(lines, cur.Content[len(cur.Content)-2].Line-1, indent), indent, path[i:], value), nil
+			return insert(lines, endOfBlock(lines, cur.Content[len(cur.Content)-2].Line-1, indent), indent, path[i:], value, eol), nil
 		}
 
 		empty := (v.Kind == yaml.ScalarNode && v.Tag == "!!null") || (v.Kind == yaml.MappingNode && len(v.Content) == 0)
@@ -151,11 +155,11 @@ func set(src string, doc *yaml.Node, path []string, value string) (string, error
 				return "", fmt.Errorf("cannot parse the value on line %d", k.Line)
 			}
 			if last {
-				lines[k.Line-1] = head + " " + value + comment + "\n"
+				lines[k.Line-1] = head + " " + value + comment + eol
 				return strings.Join(lines, ""), nil
 			}
-			lines[k.Line-1] = head + comment + "\n"
-			return insert(lines, k.Line, k.Column-1+2, path[i+1:], value), nil
+			lines[k.Line-1] = head + comment + eol
+			return insert(lines, k.Line, k.Column-1+2, path[i+1:], value, eol), nil
 		}
 
 		if last {
@@ -212,18 +216,18 @@ func endOfBlock(lines []string, lastKey, indent int) int {
 }
 
 // insert puts path as a nested block before lines[at].
-func insert(lines []string, at, indent int, path []string, value string) string {
+func insert(lines []string, at, indent int, path []string, value, eol string) string {
 	var b strings.Builder
 	for i, key := range path {
 		b.WriteString(strings.Repeat(" ", indent+2*i) + key + ":")
 		if i == len(path)-1 {
 			b.WriteString(" " + value)
 		}
-		b.WriteString("\n")
+		b.WriteString(eol)
 	}
 	head := strings.Join(lines[:at], "")
 	if head != "" && !strings.HasSuffix(head, "\n") {
-		head += "\n"
+		head += eol
 	}
 	return head + b.String() + strings.Join(lines[at:], "")
 }

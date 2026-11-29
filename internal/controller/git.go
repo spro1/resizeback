@@ -32,18 +32,25 @@ func clone(ctx context.Context, url, revision, token string) (*repo, error) {
 	if revision != "" && revision != "HEAD" {
 		args = append(args, "--branch", revision)
 	}
-	if _, err := r.git(ctx, append(args, "--", url, ".")...); err != nil {
+	if err := r.checkout(ctx, args, url, revision); err != nil {
 		os.RemoveAll(dir)
 		return nil, err
 	}
+	return r, nil
+}
+
+func (r *repo) checkout(ctx context.Context, args []string, url, revision string) (err error) {
+	if _, err = r.git(ctx, append(args, "--", url, ".")...); err != nil {
+		return err
+	}
 	if r.base, err = r.git(ctx, "rev-parse", "--abbrev-ref", "HEAD"); err != nil {
-		return nil, err
+		return err
 	}
 	if r.base == "HEAD" { // a tag or a commit cannot receive a pull request
-		return nil, fmt.Errorf("%w: revision %q is not a branch", core.ErrUnsupported, revision)
+		return fmt.Errorf("%w: revision %q is not a branch", core.ErrUnsupported, revision)
 	}
 	r.baseSHA, err = r.git(ctx, "rev-parse", "HEAD")
-	return r, err
+	return err
 }
 
 func (r *repo) git(ctx context.Context, args ...string) (string, error) {

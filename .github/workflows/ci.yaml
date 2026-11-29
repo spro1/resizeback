@@ -15,7 +15,7 @@ jobs:
           go-version-file: go.mod
       - run: make test
       - name: Generated files are up to date
-        run: make generate && git diff --exit-code
+        run: make generate && git add -A && git diff --cached --exit-code
       - run: docker build -t resizeback:ci .
   dco:
     if: github.event_name == 'pull_request'

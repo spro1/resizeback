@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/spro1/resizeback/core"
-	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
@@ -76,7 +75,7 @@ func detect(out io.Writer, chart, values string) error {
 		if err != nil {
 			return err
 		}
-		if err := yaml.Unmarshal(src, &vals); err != nil {
+		if vals, err = core.ReadValues(src); err != nil {
 			return err
 		}
 	}
@@ -189,7 +188,10 @@ func krr(out io.Writer, file string, src core.Source, namespace string, p core.P
 		}
 		key := s.Kind + "/" + s.Name
 		if _, ok := current[key]; !ok {
-			current[key], _ = src.Current(s.Kind, s.Name) // not in this source: skipped below
+			var err error
+			if current[key], err = src.Current(s.Kind, s.Name); err != nil && !strings.Contains(err.Error(), "not found in") {
+				return err // the source cannot be read at all, which is not the same as "not in this source"
+			}
 		}
 		cur, ok := current[key][s.Container.Container]
 		if !ok {

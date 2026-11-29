@@ -8,10 +8,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"reflect"
+	"sort"
 	"strings"
 
-	"gopkg.in/yaml.v3"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/cli"
@@ -49,6 +48,10 @@ func (s Source) Current(kind, name string) (map[string]map[string]any, error) {
 	}
 	defer root.Close()
 	all, err := s.render(root)
+	if format, _ := s.format(root); err == nil && format == "manifest" {
+		// The same file Apply would edit, or an error when two files define the workload.
+		_, all, err = s.findManifest(root, kind, name)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +92,8 @@ func (s Source) Apply(target Container, changes Changes) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		chartDir := filepath.Join(s.Root, s.Path)
-		if err := EnsureDependencies(chartDir); err != nil {
+		chartDir, err := s.chartDir()
+		if err != nil {
 			return "", err
 		}
 		out, err := Apply(chartDir, base, src, s.Release, target, s.Keys[target.Container], changes)
@@ -144,8 +147,8 @@ func (s Source) render(root *os.Root) (map[Container]map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		chartDir := filepath.Join(s.Root, s.Path)
-		if err := EnsureDependencies(chartDir); err != nil {
+		chartDir, err := s.chartDir()
+		if err != nil {
 			return nil, err
 		}
 		return Render(chartDir, vals, s.Release)
@@ -164,10 +167,39 @@ func (s Source) render(root *os.Root) (map[Container]map[string]any, error) {
 	return out, err
 }
 
-// findManifest returns the file in Path that defines the workload.
+// chartDir returns the chart's directory, ready to load. Helm reads the chart with plain file
+// access and follows symbolic links, so a link out of the repository would let a template
+// read any file the process can (.Files.Get) and show it in a proposal. Such charts are refused.
+func (s Source) chartDir() (string, error) {
+	rootDir, err := filepath.EvalSymlinks(s.Root)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(s.Root, s.Path)
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.Type()&fs.ModeSymlink == 0 {
+			return err
+		}
+		to, err := filepath.EvalSymlinks(p)
+		if rel, relErr := filepath.Rel(rootDir, to); err != nil || relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%w: %s is a symbolic link that leaves the repository", ErrUnsupported, strings.TrimPrefix(p, s.Root))
+		}
+		// shortcut: a link to a directory inside the repository is not walked into, so links
+		// inside it are not checked; refuse all links under the chart if that ever matters
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return dir, EnsureDependencies(dir)
+}
+
+// findManifest returns the file in Path that defines the workload, and what that file holds.
+// A workload defined in two files is refused: which one is deployed cannot be known from here.
 func (s Source) findManifest(root *os.Root, kind, name string) (string, map[Container]map[string]any, error) {
 	var file string
 	var found map[Container]map[string]any
+	var dup error
 	err := s.eachYAML(root, false, func(f string, src []byte) bool {
 		all, err := ManifestResources(src)
 		if err != nil {
@@ -175,12 +207,18 @@ func (s Source) findManifest(root *os.Root, kind, name string) (string, map[Cont
 		}
 		for ct := range all {
 			if ct.Kind == kind && ct.Name == name {
+				if file != "" && file != f {
+					dup = fmt.Errorf("%w: %s/%s is defined in both %s and %s; point the binding's path at a directory that holds one of them", ErrKeyRequired, kind, name, file, f)
+					return false
+				}
 				file, found = f, all
-				return false
 			}
 		}
 		return true
 	})
+	if dup != nil {
+		return "", nil, dup
+	}
 	if err == nil && file == "" {
 		err = fmt.Errorf("%s/%s not found in %s", kind, name, path.Join(".", s.Path))
 	}
@@ -255,10 +293,14 @@ func (s Source) applyKustomize(root *os.Root, target Container, changes Changes)
 		if err != nil {
 			return true
 		}
+		var cands []Container
 		for inFile := range docs {
-			if inFile.Kind != target.Kind || inFile.Container != target.Container {
-				continue
+			if inFile.Kind == target.Kind && inFile.Container == target.Container {
+				cands = append(cands, inFile)
 			}
+		}
+		sort.Slice(cands, func(a, b int) bool { return cands[a].Name < cands[b].Name }) // same input, same edit
+		for _, inFile := range cands {
 			out, err := ApplyManifest(src, inFile, changes)
 			if err != nil || root.WriteFile(file, out, 0o644) != nil {
 				continue
@@ -282,15 +324,10 @@ func (s Source) applyKustomize(root *os.Root, target Container, changes Changes)
 
 func (s Source) kustomizeConfirms(before map[Container]map[string]any, target Container, changes Changes) bool {
 	after, err := s.renderKustomize()
-	if err != nil || len(after) != len(before) {
+	if err != nil {
 		return false
 	}
-	for ct, res := range after {
-		if ct != target && !reflect.DeepEqual(res, before[ct]) {
-			return false
-		}
-	}
-	return checkResult(target, before[target], after[target], changes) == nil
+	return verify(before, after, target, changes) == nil
 }
 
 // valueFiles returns the values files as repository-relative paths.
@@ -316,8 +353,8 @@ func readValues(root *os.Root, files []string) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		var v map[string]any
-		if err := yaml.Unmarshal(src, &v); err != nil {
+		v, err := ReadValues(src)
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f, err)
 		}
 		vals = mergeMaps(vals, v)

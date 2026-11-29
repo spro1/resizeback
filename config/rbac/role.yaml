@@ -38,13 +38,9 @@ rules:
   - resizeback.io
   resources:
   - resizepolicies
-  - resizeproposals
-  - sourcebindings
   verbs:
-  - create
   - get
   - list
-  - update
   - watch
 - apiGroups:
   - resizeback.io
@@ -54,6 +50,16 @@ rules:
   - sourcebindings/status
   verbs:
   - get
+  - update
+- apiGroups:
+  - resizeback.io
+  resources:
+  - resizeproposals
+  - sourcebindings
+  verbs:
+  - create
+  - get
+  - list
   - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
