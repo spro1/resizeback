@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,7 +78,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		if r.Header.Get("Authorization") != "Bearer t0ken" {
 			t.Errorf("call without the token: %s %s", r.Method, r.URL)
 		}
-		var in struct{ Head string }
+		var in struct{ Head, State string }
 		json.NewDecoder(r.Body).Decode(&in)
 		var n int
 		var tail string
@@ -105,6 +106,9 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		case err == nil && g.prs[n] != nil:
 			if r.Method == "PATCH" {
 				g.patched++
+				if in.State != "" {
+					g.prs[n].State = in.State
+				}
 			}
 			json.NewEncoder(w).Encode(g.prs[n])
 		default:
@@ -345,6 +349,91 @@ func TestReconcile(t *testing.T) {
 	}
 	if api, agent := proposal("deployment-api"), proposal("daemonset-agent"); api.Status.Phase != v1alpha1.PhasePROpen || agent.Status.Phase != "" || agent.Status.PullRequestURL != "" {
 		t.Errorf("after the agent dropped out: api=%s agent=%+v", api.Status.Phase, agent.Status)
+	}
+
+	// 7. The api's recommendation comes to match Git. Nothing is left to propose in its pull
+	// request, so the operator closes it, and does not take its own closing for a rejection.
+	recommend := func(cpu, mem string) {
+		t.Helper()
+		v := vpa("Deployment", "api", "api", cpu, mem)
+		if err := c.Get(ctx, client.ObjectKeyFromObject(v), v); err != nil {
+			t.Fatal(err)
+		}
+		unstructured.SetNestedSlice(v.Object, []any{map[string]any{"containerName": "api", "target": map[string]any{"cpu": cpu, "memory": mem}}}, "status", "recommendation", "containerRecommendations")
+		if err := c.Update(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := gh.openPR("resizeback/shop/default/app-shop@main")
+	recommend("500m", "1Gi")
+	now = now.Add(7 * 24 * time.Hour)
+	reconcile()
+	if api := proposal("deployment-api"); open.State != "closed" || api.Status.Phase != "" {
+		t.Errorf("nothing left to propose: pull request %s, proposal %+v", open.State, api.Status)
+	}
+	// A week later there is a difference again: proposed at once, no snooze.
+	recommend("100m", "300Mi")
+	now = now.Add(7 * 24 * time.Hour)
+	created := gh.created
+	reconcile()
+	if api := proposal("deployment-api"); api.Status.Phase != v1alpha1.PhasePROpen || gh.created != created+1 {
+		t.Errorf("proposed again: %+v created=%d", api.Status, gh.created-created)
+	}
+
+	// 8. A dry-run preview that no longer holds is removed.
+	gh.openPR("resizeback/shop/default/app-shop@main").State = "closed" // merged or closed by a person; either way not open
+	var prop v1alpha1.ResizeProposal
+	c.Get(ctx, client.ObjectKey{Namespace: "shop", Name: "deployment-api"}, &prop)
+	prop.Status = v1alpha1.ResizeProposalStatus{Phase: v1alpha1.PhaseDryRun}
+	if err := c.Status().Update(ctx, &prop); err != nil {
+		t.Fatal(err)
+	}
+	recommend("500m", "1Gi")
+	setDryRun(true)
+	reconcile()
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "shop", Name: "deployment-api"}, &prop); !apierrors.IsNotFound(err) {
+		t.Errorf("stale dry-run proposal is still there: %v %+v", err, prop.Status)
+	}
+}
+
+func TestCloneRevision(t *testing.T) {
+	remote := filepath.Join(t.TempDir(), "r.git")
+	git(t, "", "init", "--bare", "-b", "main", remote)
+	seed := t.TempDir()
+	git(t, "", "clone", remote, seed)
+	os.WriteFile(filepath.Join(seed, "f"), nil, 0o644)
+	git(t, seed, "add", ".")
+	git(t, seed, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "seed")
+	git(t, seed, "tag", "v1")
+	git(t, seed, "push", "origin", "HEAD:main", "v1")
+	sha := git(t, seed, "rev-parse", "HEAD")
+	for rev, wantBase := range map[string]string{"main": "main", "": "main", "HEAD": "main", "v1": "", sha: "", "nosuchbranch": ""} {
+		r, err := clone(context.Background(), remote, rev, "")
+		switch {
+		case wantBase != "":
+			if err != nil || r.base != wantBase {
+				t.Errorf("%q: base %v, %v", rev, r, err)
+			}
+		case rev == "nosuchbranch":
+			if err == nil || errors.Is(err, core.ErrUnsupported) {
+				t.Errorf("%q: %v", rev, err)
+			}
+		case !errors.Is(err, core.ErrUnsupported):
+			t.Errorf("%q should be reported as unsupported: %v", rev, err)
+		}
+		if r != nil {
+			os.RemoveAll(r.dir)
+		}
+	}
+}
+
+func TestInitChanges(t *testing.T) {
+	res := func(cpu string) map[string]any { return map[string]any{"requests": map[string]any{"cpu": cpu}} }
+	before := map[string]map[string]any{"app": res("500m"), "init:setup": res("500m"), "init:other": res("100m")}
+	after := map[string]map[string]any{"app": res("250m"), "init:setup": res("250m"), "init:other": res("100m")}
+	want := []v1alpha1.ProposedChange{{Container: "init:setup", Field: "requests.cpu", From: "500m", To: "250m"}}
+	if got := initChanges(before, after); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v", got)
 	}
 }
 

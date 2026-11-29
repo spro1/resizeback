@@ -14,9 +14,11 @@ import (
 type Finding struct {
 	Key    []string    // values key that sets this container's resources; nil if none was found
 	Shared []Container // other containers the same key sets
+	Init   []Container // init containers of the same workload the key also sets; they move with it
 }
 
-// OK means editing the key changes the target container and nothing else.
+// OK means editing the key changes the target container and, at most, init containers of
+// its own workload.
 func (f Finding) OK() bool { return f.Key != nil && len(f.Shared) == 0 }
 
 // Detect puts a marker value into every candidate resources key found in the values and the
@@ -100,7 +102,11 @@ refs:
 		}
 		f := Finding{Key: cands[i]}
 		for other, j := range hit {
-			if j == i && other != ct {
+			switch {
+			case j != i || other == ct:
+			case companion(ct, other):
+				f.Init = append(f.Init, other)
+			default:
 				f.Shared = append(f.Shared, other)
 			}
 		}
@@ -108,6 +114,14 @@ refs:
 		out[ct] = f
 	}
 	return out, nil
+}
+
+// companion reports whether other is an init container of target's workload. Charts often
+// size a container and its init containers with one key. Such an edit is accepted, and the
+// caller says so in the proposal.
+func companion(target, other Container) bool {
+	return other.Kind == target.Kind && other.Name == target.Name &&
+		strings.HasPrefix(other.Container, InitPrefix) && !strings.HasPrefix(target.Container, InitPrefix)
 }
 
 func sentinel(i int) string { return fmt.Sprintf("%dm", 70001+i) }

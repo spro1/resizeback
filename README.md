@@ -86,7 +86,7 @@ To get real pull requests, point a `SourceBinding` at a repository of your own, 
 2. It finds where each workload comes from, a `SourceBinding`: from the Argo CD Application that manages it, or from one you wrote.
 3. It decides what to propose: small differences are ignored, and one step never cuts CPU by more than 50% or memory by more than 25%.
 4. It clones the repository, edits the values, renders again, and checks that the target container got the wanted values and nothing else moved.
-5. It opens one pull request per application, or updates the one that is already open, and records the state in a `ResizeProposal`. Closing the pull request means no: it will not ask again for 30 days.
+5. It opens one pull request per application, or updates the one that is already open, and records the state in a `ResizeProposal`. Closing the pull request means no: it will not ask again for 30 days. When a recommendation comes to match Git, the workload is taken out of the pull request again.
 
 All numbers are per-policy settings. Details: [docs/architecture.md](docs/architecture.md).
 

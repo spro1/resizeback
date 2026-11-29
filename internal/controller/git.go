@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/spro1/resizeback/core"
 )
+
+var commitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
 // repo is a shallow working tree of one repository branch.
 type repo struct {
@@ -41,13 +44,16 @@ func clone(ctx context.Context, url, revision, token string) (*repo, error) {
 
 func (r *repo) checkout(ctx context.Context, args []string, url, revision string) (err error) {
 	if _, err = r.git(ctx, append(args, "--", url, ".")...); err != nil {
+		if commitSHA.MatchString(revision) { // git only says "remote branch not found"
+			return fmt.Errorf("%w: revision %q is a commit, not a branch; a pull request needs a branch to target", core.ErrUnsupported, revision)
+		}
 		return err
 	}
 	if r.base, err = r.git(ctx, "rev-parse", "--abbrev-ref", "HEAD"); err != nil {
 		return err
 	}
 	if r.base == "HEAD" { // a tag or a commit cannot receive a pull request
-		return fmt.Errorf("%w: revision %q is not a branch", core.ErrUnsupported, revision)
+		return fmt.Errorf("%w: revision %q is a tag, not a branch; a pull request needs a branch to target", core.ErrUnsupported, revision)
 	}
 	r.baseSHA, err = r.git(ctx, "rev-parse", "HEAD")
 	return err

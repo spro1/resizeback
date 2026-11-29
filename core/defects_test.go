@@ -168,3 +168,50 @@ func TestSetKeepsCRLF(t *testing.T) {
 		t.Errorf("mixed line endings: %q %v", out, err)
 	}
 }
+
+// One values key sizes a container and an init container of the same workload. The edit is
+// accepted, and the init container moves by the same fields. An init container of another
+// workload moving is still refused.
+func TestInitContainerSharingTheKey(t *testing.T) {
+	const tmpl = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: setup
+          resources: {{ toYaml .Values.resources | nindent 12 }}
+      containers:
+        - name: api
+          resources: {{ toYaml .Values.resources | nindent 12 }}
+`
+	repo := t.TempDir()
+	write(t, repo, map[string]string{
+		"chart/Chart.yaml":            "apiVersion: v2\nname: c\nversion: 0.1.0\n",
+		"chart/values.yaml":           "resources:\n  requests:\n    cpu: 500m\n",
+		"chart/templates/deploy.yaml": tmpl,
+	})
+	src := Source{Root: repo, Path: "chart", Release: Release{Name: "r"}}
+	target := Container{"Deployment", "api", "api"}
+	found, err := Detect(filepath.Join(repo, "chart"), map[string]any{}, Release{Name: "r"})
+	if f := found[target]; err != nil || !f.OK() || len(f.Init) != 1 {
+		t.Fatalf("detect: %+v %v", f, err)
+	}
+	if _, err := src.Apply(target, Changes{"requests.cpu": "250m"}); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := src.Current("Deployment", "api")
+	if dig(cur["api"], "requests", "cpu") != "250m" || dig(cur[InitPrefix+"setup"], "requests", "cpu") != "250m" {
+		t.Errorf("after the edit: %v", cur)
+	}
+
+	res := func(cpu string) map[string]any { return map[string]any{"requests": map[string]any{"cpu": cpu}} }
+	other := Container{"Deployment", "worker", InitPrefix + "setup"}
+	before := map[Container]map[string]any{target: res("500m"), other: res("500m")}
+	after := map[Container]map[string]any{target: res("250m"), other: res("250m")}
+	if err := verify(before, after, target, Changes{"requests.cpu": "250m"}); err == nil {
+		t.Error("an init container of another workload moved and it passed")
+	}
+}

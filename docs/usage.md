@@ -152,7 +152,8 @@ kubectl get resizepolicy,sourcebinding,resizeproposal -n shop
 | `DryRun` | Would be proposed. Nothing was pushed |
 | `PROpen` | In an open pull request. Later runs update that pull request |
 | `Merged` | Merged. The next run proposes again if there is still a difference |
-| `Closed` | Closed without merging. No new proposal for `snoozeOnCloseDays` |
+| (empty) | Was in a pull request and is not any more: the recommendation came to match Git, or its edit failed this time |
+| `Closed` | Closed by a person without merging. No new proposal for `snoozeOnCloseDays` |
 
 `SourceBinding` has a `Ready` condition. When it is false, the reason says what to do. (A workload that Argo CD manages in a way that is not supported has no binding yet to carry the reason; it is counted as failed in the policy's summary and explained in the operator's log.)
 
@@ -161,7 +162,11 @@ kubectl get resizepolicy,sourcebinding,resizeproposal -n shop
 | `KeyRequired` | The place that sets the container's resources could not be determined with certainty: no Helm values key reaches only this container, the Kustomize overlay has no patch for it, or two manifest files define the workload | Name the key in `spec.containers`, add a patch to the overlay, or point `path` at the directory of one environment |
 | `Unsupported` | The layout is not handled: multiple sources, a chart from a Helm repository, inline Helm values or Kustomize patches, a revision that is not a branch, a non-`https` URL, a chart with a symbolic link out of the repository | Write a binding by hand that points at the files, if they are in Git |
 | `NotManaged` | The binding was discovered through a CD tool, and no application manages the workload any more | Delete the binding, or write one by hand |
-| `Error` | Anything else; the message has the details. Common: the edit would change something besides the wanted values (another container, a Job or an init container fed by the same values key, or the container's own limits), or a request would exceed its limit | Often fixed by writing the container's full resources in the edited file, or by giving the container its own values key |
+| `Error` | Anything else; the message has the details. Common: the edit would change something besides the wanted values (another workload's container or a Job fed by the same values key, or the container's own limits), or a request would exceed its limit | Often fixed by writing the container's full resources in the edited file, or by giving the container its own values key |
+
+When nothing in a pull request is recommended any more, the operator closes it. A `DryRun` proposal that no longer holds is deleted.
+
+A container named `init:<name>` in a proposal is an init container sized by the same setting as a regular container of the workload. It changes because the setting is shared, not because anything was recommended for it, so check that it still has enough.
 
 A workload with no proposal and no failing binding was skipped on purpose: it has no VPA recommendation yet, its VPA is younger than `minObservationDays`, the change is below `minChangePercent`, or nothing manages it and nobody wrote a binding.
 

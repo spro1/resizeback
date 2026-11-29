@@ -54,7 +54,8 @@ type PolicyReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=resizeback.io,resources=resizepolicies,verbs=get;list;watch
-// +kubebuilder:rbac:groups=resizeback.io,resources=sourcebindings;resizeproposals,verbs=get;list;create;update
+// +kubebuilder:rbac:groups=resizeback.io,resources=sourcebindings,verbs=get;list;create;update
+// +kubebuilder:rbac:groups=resizeback.io,resources=resizeproposals,verbs=get;list;create;update;delete
 // +kubebuilder:rbac:groups=resizeback.io,resources=resizepolicies/status;sourcebindings/status;resizeproposals/status,verbs=get;update
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets;daemonsets,verbs=get;list
 // +kubebuilder:rbac:groups=autoscaling.k8s.io,resources=verticalpodautoscalers,verbs=get;list
@@ -121,7 +122,8 @@ type plan struct {
 	src     core.Source
 	vpa     string
 	changes []v1alpha1.ProposedChange
-	per     map[string]core.Changes // container → changes
+	per     map[string]core.Changes   // container → changes
+	cur     map[string]map[string]any // container → resources in Git before the edit, init containers included
 }
 
 // unchanged reports whether an open pull request already proposes exactly this.
@@ -478,6 +480,7 @@ func (r *PolicyReconciler) plan(ctx context.Context, pol *v1alpha1.ResizePolicy,
 	if err != nil {
 		return nil, err
 	}
+	p.cur = cur
 	maxDecrease := or(pol.Spec.Thresholds.MaxDecreasePercent, 50)
 	params := core.Params{
 		MinChange:         float64(or(pol.Spec.Thresholds.MinChangePercent, 15)),
@@ -509,9 +512,45 @@ func (r *PolicyReconciler) plan(ctx context.Context, pol *v1alpha1.ResizePolicy,
 		}
 	}
 	if len(p.changes) == 0 {
+		// Nothing to propose any more. What an earlier run recorded is out of date.
+		switch {
+		case p.prop == nil:
+		case p.prop.Status.Phase == v1alpha1.PhaseDryRun:
+			return nil, client.IgnoreNotFound(r.Delete(context.WithoutCancel(ctx), p.prop))
+		case p.prop.Status.Phase == v1alpha1.PhasePROpen:
+			return p, nil // joins its group with no changes, so the pull request is rebuilt without it
+		}
 		return nil, nil
 	}
 	return p, nil
+}
+
+// initChanges lists what an edit did to the workload's init containers. A values key can
+// size a container and its init containers together; the proposal has to say so.
+func initChanges(before, after map[string]map[string]any) []v1alpha1.ProposedChange {
+	var out []v1alpha1.ProposedChange
+	names := make([]string, 0, len(after))
+	for c := range after {
+		if strings.HasPrefix(c, core.InitPrefix) {
+			names = append(names, c)
+		}
+	}
+	sort.Strings(names)
+	for _, c := range names {
+		for _, field := range []string{"requests.cpu", "requests.memory", "limits.cpu", "limits.memory"} {
+			kind, res, _ := strings.Cut(field, ".")
+			val := func(m map[string]any) string {
+				if rm, _ := m[kind].(map[string]any); rm[res] != nil {
+					return fmt.Sprint(rm[res])
+				}
+				return ""
+			}
+			if from, to := val(before[c]), val(after[c]); from != to {
+				out = append(out, v1alpha1.ProposedChange{Container: c, Field: field, From: from, To: to})
+			}
+		}
+	}
+	return out
 }
 
 // publish puts a group of plans on one branch, one commit per workload, and opens or
@@ -528,8 +567,12 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 	if err := rp.startBranch(ctx, branch); err != nil {
 		return failAll(plans, err)
 	}
-	var done []*plan
+	var done, dropped []*plan
 	for _, p := range plans {
+		if len(p.per) == 0 { // was in the pull request, needs no change now
+			dropped = append(dropped, p)
+			continue
+		}
 		var files []string
 		var err error
 		for _, c := range sortedContainers(p.per) {
@@ -538,6 +581,12 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 				break
 			}
 			files = append(files, file)
+		}
+		if err == nil {
+			var after map[string]map[string]any
+			if after, err = p.src.Current(p.w.Kind, p.w.Name); err == nil {
+				p.changes = append(p.changes, initChanges(p.cur, after)...)
+			}
 		}
 		if err == nil {
 			err = rp.commit(ctx, files, fmt.Sprintf("Right-size %s in %s", p.w, p.w.Namespace))
@@ -550,13 +599,24 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 		done = append(done, p)
 	}
 	// Pushing the same content again only notifies reviewers.
-	// shortcut: when every remaining member is unchanged, a member that dropped out stays in
-	// the open pull request until another one changes; compare membership too if that matters
-	same := true
+	same := len(dropped) == 0
 	for _, p := range done {
 		same = same && p.unchanged()
 	}
 	if same {
+		return false, errs
+	}
+	if len(done) == 0 { // every member dropped out (failures aside): nothing is left to propose
+		if pol.Spec.PullRequest.DryRun || len(dropped) == 0 {
+			return false, errs
+		}
+		// Close first, then clear the records: left as they are, the next run would read our
+		// own closing as a person's rejection and snooze the workloads.
+		url := dropped[0].prop.Status.PullRequestURL
+		if err := gh.close(ctx, url); err != nil {
+			return failAll(dropped, err)
+		}
+		r.clearProposals(ctx, pol.Namespace, url, nil)
 		return false, errs
 	}
 	if pol.Spec.PullRequest.DryRun {
@@ -597,19 +657,26 @@ func (r *PolicyReconciler) publish(ctx context.Context, pol *v1alpha1.ResizePoli
 	// The branch was rebuilt from these members only. A workload that was in the pull request
 	// before and is not now (it failed this time, or needs no change any more) must not go on
 	// saying it is open there.
+	r.clearProposals(ctx, pol.Namespace, pr.HTMLURL, in)
+	return true, errs
+}
+
+// clearProposals empties the status of the namespace's proposals that say they are open in
+// the pull request at url, except the ones named in keep.
+func (r *PolicyReconciler) clearProposals(ctx context.Context, namespace, url string, keep map[string]bool) {
+	ctx = context.WithoutCancel(ctx)
 	var props v1alpha1.ResizeProposalList
-	if err := r.Reader.List(ctx, &props, client.InNamespace(pol.Namespace)); err != nil {
+	if err := r.Reader.List(ctx, &props, client.InNamespace(namespace)); err != nil {
 		log.FromContext(ctx).Error(err, "cannot list ResizeProposals")
 	}
 	for i := range props.Items {
-		if prop := &props.Items[i]; !in[prop.Name] && prop.Status.Phase == v1alpha1.PhasePROpen && prop.Status.PullRequestURL == pr.HTMLURL {
+		if prop := &props.Items[i]; !keep[prop.Name] && prop.Status.Phase == v1alpha1.PhasePROpen && prop.Status.PullRequestURL == url {
 			prop.Status = v1alpha1.ResizeProposalStatus{}
 			if err := r.Status().Update(ctx, prop); err != nil {
 				log.FromContext(ctx).Error(err, "cannot clear a stale ResizeProposal", "name", prop.Name)
 			}
 		}
 	}
-	return true, errs
 }
 
 // record stores the plan as the workload's ResizeProposal. No url means a dry run.
@@ -654,12 +721,17 @@ func prBody(plans []*plan) string {
 	for _, p := range plans {
 		fmt.Fprintf(&b, "\n### `%s` in `%s`\n\nSource of the recommendation: VerticalPodAutoscaler `%s`.\n\n", p.w, p.w.Namespace, p.vpa)
 		b.WriteString("| Container | Field | Current | Proposed |\n| --- | --- | --- | --- |\n")
+		init := false
 		for _, c := range p.changes {
 			from := c.From
 			if from == "" {
 				from = "(unset)"
 			}
+			init = init || strings.HasPrefix(c.Container, core.InitPrefix)
 			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", c.Container, c.Field, from, c.To)
+		}
+		if init {
+			b.WriteString("\nContainers marked `init:` are init containers that the same setting sizes. No recommendation covers them; they change because the setting is shared. Check that they still have enough.\n")
 		}
 	}
 	b.WriteString("\nNothing changes in the cluster until this is merged and your CD tool syncs it. Close this pull request to reject the proposal; it will not be proposed again during the snooze period.\n")

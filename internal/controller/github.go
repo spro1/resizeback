@@ -114,21 +114,40 @@ func (g *github) addLabels(ctx context.Context, number int, labels []string) err
 	return g.do(ctx, "POST", fmt.Sprintf("/issues/%d/labels", number), map[string][]string{"labels": labels}, &ignored)
 }
 
-// state returns the current state of a pull request given its URL (.../owner/repo/pull/123).
+// pullURL turns a pull request's page URL (.../owner/repo/pull/123) into its API URL.
 // Owner and repository come from the URL, not from the binding: the binding may have moved,
 // and the number means nothing in another repository.
-func (g *github) state(ctx context.Context, prURL string) (pullRequest, error) {
-	var pr pullRequest
+func (g *github) pullURL(prURL string) (string, error) {
 	u, err := url.Parse(prURL)
 	if err != nil {
-		return pr, err
+		return "", err
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	n := len(parts)
 	if n < 4 || parts[n-2] != "pull" || parts[n-1] == "" || strings.Trim(parts[n-1], "0123456789") != "" {
-		return pr, fmt.Errorf("cannot parse pull request URL %q", prURL)
+		return "", fmt.Errorf("cannot parse pull request URL %q", prURL)
 	}
-	return pr, call(ctx, "GET", fmt.Sprintf("%s/repos/%s/%s/pulls/%s", g.api, parts[n-4], parts[n-3], parts[n-1]), g.token, nil, &pr)
+	return fmt.Sprintf("%s/repos/%s/%s/pulls/%s", g.api, parts[n-4], parts[n-3], parts[n-1]), nil
+}
+
+// state returns the current state of a pull request.
+func (g *github) state(ctx context.Context, prURL string) (pullRequest, error) {
+	var pr pullRequest
+	api, err := g.pullURL(prURL)
+	if err != nil {
+		return pr, err
+	}
+	return pr, call(ctx, "GET", api, g.token, nil, &pr)
+}
+
+// close closes a pull request that has nothing left to propose.
+func (g *github) close(ctx context.Context, prURL string) error {
+	api, err := g.pullURL(prURL)
+	if err != nil {
+		return err
+	}
+	var ignored pullRequest
+	return call(ctx, "PATCH", api, g.token, map[string]string{"state": "closed"}, &ignored)
 }
 
 // appToken exchanges GitHub App credentials for a short-lived installation token.

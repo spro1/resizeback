@@ -79,7 +79,7 @@ resizeback/[<cluster>/]<namespace>/<policy>/<group>[@<revision>]
 
 `<group>` is `app-<application>`, `_all` or the binding name, depending on `groupBy`. The same workloads therefore always land in the same pull request, which is updated in place instead of duplicated. Branches are force-pushed, which is why everything that distinguishes two groups is in the name; the one thing the operator cannot know is which cluster it runs in, so two clusters proposing to one repository must be told apart with `--cluster-name`.
 
-When a run produces the same content as the open pull request, nothing is pushed. When the branch is rebuilt without a workload that used to be in it (its edit failed this time, or it needs no change any more), that workload's proposal stops saying it is open there.
+When a run produces the same content as the open pull request, nothing is pushed. A workload that was in the pull request and needs no change any more is taken out of it: the branch is rebuilt without it and its proposal stops saying it is open there. When nothing is left to propose, the operator closes the pull request, and does not count its own closing as a rejection. A dry-run proposal that no longer holds is deleted.
 
 The Git and GitHub work of a run has a deadline of 30 minutes and HTTP calls one of a minute, so a stalled Git host cannot block later runs. When the inputs cannot even be listed, the run is retried with backoff instead of counting as done.
 
@@ -108,7 +108,7 @@ Nothing in a chart says which values key feeds which container. `core.Detect` fi
 
 1. Collect candidates: every value in the merged values that looks like resources (a map with `requests` or `limits`, or an empty value named `resources`), plus every `.Values.<path>.resources` reference found in the template sources, for charts whose defaults mention the key only in a comment.
 2. For each candidate, render the chart with a marker quantity in that key and see which containers receive it.
-3. Accept a key for a container only when it is the single key that reaches it and it reaches no other container.
+3. Accept a key for a container only when it is the single key that reaches it and it reaches no other container, apart from init containers of the same workload.
 
 A key given in the binding (`spec.containers[].resourcesPath`) skips detection. The edit goes to the last values file, which has the highest precedence; a key that so far only exists in the chart's defaults is added there.
 
@@ -127,6 +127,7 @@ After any edit, the source is rendered again and compared with the render before
 - the target container has exactly the wanted values;
 - everything else in its `resources` is what it was, including resources other than CPU and memory (a values key can replace a chart default that carried more than the field being set);
 - no other container's resources changed, and the same containers are rendered. "Other" means every pod template in the output, also kinds and containers that are never proposed for: Jobs, CronJobs, init containers;
+- one exception: an init container of the same workload may change with the target, by exactly the same fields. Charts often size a container and its init containers with one key, and refusing that would leave such workloads without any way to be proposed for. The proposal and the pull request list the init container as changing too, marked `init:`, with a note that no recommendation covers it;
 - no request exceeds its limit.
 
 Helm values are read the way Helm reads them (YAML 1.1, where `no` and `off` are booleans), so the render that is checked is the render Helm would produce.
@@ -143,13 +144,14 @@ stateDiagram-v2
     PROpen --> PROpen: new recommendation, same branch updated
     PROpen --> Merged: a person merges
     PROpen --> Closed: a person closes
+    PROpen --> [*]: nothing left to propose, closed by the operator
     Merged --> PROpen: next run still sees a difference
     Closed --> PROpen: after snoozeOnCloseDays
 ```
 
 The state of a pull request is always asked from the repository its URL names, also after a binding has moved.
 
-Closing a pull request is how a person says no. The operator does not merge, and has no option to.
+Closing a pull request is how a person says no. The operator never merges. It closes a pull request only when there is nothing left in it to propose.
 
 ## Extension points
 

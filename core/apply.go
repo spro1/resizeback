@@ -111,7 +111,11 @@ func verify(before, after map[Container]map[string]any, target Container, change
 		return fmt.Errorf("%s is not in the rendered output", target)
 	}
 	for ct, res := range after {
-		if ct != target && !reflect.DeepEqual(res, before[ct]) {
+		if ct == target || reflect.DeepEqual(res, before[ct]) {
+			continue
+		}
+		// An init container of the same workload may move with the target, by exactly the same fields.
+		if !companion(target, ct) || !onlyChanged(before[ct], res, changes) {
 			return fmt.Errorf("the edit also changes the resources of %s", ct)
 		}
 	}
@@ -129,13 +133,12 @@ func checkResult(ct Container, before, res map[string]any, changes Changes) erro
 	// Everything else the container had must still be there, whatever it is called (other
 	// requests and limits, ephemeral-storage, extended resources). Setting a values key can
 	// replace a chart default that carried more than the field being set.
-	want, got := copyMap(before), copyMap(res)
-	for field, val := range changes {
-		setPath(want, strings.Split(field, "."), val)
-		setPath(got, strings.Split(field, "."), val)
-	}
-	if !reflect.DeepEqual(want, got) {
-		return fmt.Errorf("the edit would also change other resources of %s (%s); write the container's full resources in the edited file first", ct, firstDiff(want, got))
+	if !onlyChanged(before, res, changes) {
+		want := copyMap(before)
+		for field, val := range changes {
+			setPath(want, strings.Split(field, "."), val)
+		}
+		return fmt.Errorf("the edit would also change other resources of %s (%s); write the container's full resources in the edited file first", ct, firstDiff(want, res))
 	}
 	for _, name := range []string{"cpu", "memory"} {
 		req, lim := dig(res, "requests", name), dig(res, "limits", name)
@@ -176,6 +179,19 @@ func ApplyManifest(src []byte, target Container, changes Changes) ([]byte, error
 		return nil, err
 	}
 	return out, verify(before, res, target, changes)
+}
+
+// onlyChanged reports whether after is before with the changed fields set and nothing else different.
+func onlyChanged(before, after map[string]any, changes Changes) bool {
+	want, got := copyMap(before), copyMap(after)
+	for field, val := range changes {
+		setPath(want, strings.Split(field, "."), val)
+		if fmt.Sprint(dig(after, strings.Split(field, ".")...)) != val {
+			return false
+		}
+		setPath(got, strings.Split(field, "."), val)
+	}
+	return reflect.DeepEqual(want, got)
 }
 
 // firstDiff names one field that differs between two resources maps, for the error message.

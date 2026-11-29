@@ -55,6 +55,15 @@ rules:
   - resizeback.io
   resources:
   - resizeproposals
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
+- apiGroups:
+  - resizeback.io
+  resources:
   - sourcebindings
   verbs:
   - create

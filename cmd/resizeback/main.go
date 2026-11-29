@@ -103,7 +103,11 @@ func detect(out io.Writer, chart, values, release string) error {
 		switch {
 		case f.OK():
 			ok++
-			fmt.Fprintf(out, "OK      %s\t%s\n", ct, strings.Join(f.Key, "."))
+			also := ""
+			if len(f.Init) > 0 {
+				also = fmt.Sprintf(" (also sets %v)", f.Init)
+			}
+			fmt.Fprintf(out, "OK      %s\t%s%s\n", ct, strings.Join(f.Key, "."), also)
 		case f.Key != nil:
 			fmt.Fprintf(out, "SHARED  %s\t%s (also sets %v)\n", ct, strings.Join(f.Key, "."), f.Shared)
 		default:
