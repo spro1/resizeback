@@ -17,6 +17,15 @@ jobs:
       - name: Generated files are up to date
         run: make generate && git add -A && git diff --cached --exit-code
       - run: docker build -t resizeback:ci .
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Known vulnerabilities in the code paths this module actually calls.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
   dco:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
