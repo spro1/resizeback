@@ -1,6 +1,11 @@
 # resizeback
 
 [![ci](https://github.com/spro1/resizeback/actions/workflows/ci.yaml/badge.svg)](https://github.com/spro1/resizeback/actions/workflows/ci.yaml)
+[![release](https://img.shields.io/github/v/release/spro1/resizeback)](https://github.com/spro1/resizeback/releases/latest)
+[![status](https://img.shields.io/badge/status-alpha-orange)](ROADMAP.md)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+**English** | [한국어](README.ko.md) · [Try it in five minutes](#try-it-in-five-minutes)
 
 A Kubernetes operator that writes resource recommendations back to Git as pull requests.
 
